@@ -1,5 +1,7 @@
 # Build subdirectory
 build/*
+build_ninja/
+`/
 
 # Object files
 *.o
