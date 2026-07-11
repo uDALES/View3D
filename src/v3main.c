@@ -23,6 +23,8 @@
 #include <stdio.h>
 #include <string.h> /* prototype: strcpy */
 #include <stdlib.h> /* prototype: exit */
+#include <errno.h>  /* prototype: errno */
+#include <limits.h> /* define: ULLONG_MAX */
 #include <math.h>   /* prototype: sqrt */
 #include <time.h>   /* prototypes: time, localtime, asctime;
                        define: tm, time_t */
@@ -79,6 +81,368 @@ IX fileCheck(I1 *filename, I1 *mode)
   return 1;
 } /* end fileCheck */
 
+#define VIEW3D_GIB 1073741824.0
+#define VIEW3D_CGROUP_UNLIMITED (1ULL << 60)
+#define VIEW3D_GUARD_FRACTION 0.90
+#define VIEW3D_PATH_BUFSIZE 4096
+
+typedef struct dense_af_estimate {
+  unsigned long long nValues;
+  unsigned long long afBytes;
+  unsigned long long pointerBytes;
+  unsigned long long totalBytes;
+  IX overflow;
+} DENSE_AF_ESTIMATE;
+
+static IX MulULL(unsigned long long a, unsigned long long b,
+                 unsigned long long *result)
+{
+  if(a != 0 && b > ULLONG_MAX / a) {
+    return 1;
+  }
+  *result = a * b;
+  return 0;
+}
+
+static DENSE_AF_ESTIMATE DenseAFEstimate(IX nSrf)
+{
+  DENSE_AF_ESTIMATE estimate;
+  unsigned long long a, b;
+
+  memset(&estimate, 0, sizeof(DENSE_AF_ESTIMATE));
+  if(nSrf < 1) {
+    estimate.overflow = 1;
+    return estimate;
+  }
+
+  if((unsigned long long)nSrf % 2 == 0) {
+    a = (unsigned long long)nSrf / 2;
+    b = (unsigned long long)nSrf + 1;
+  } else {
+    a = (unsigned long long)nSrf;
+    b = ((unsigned long long)nSrf + 1) / 2;
+  }
+
+  if(MulULL(a, b, &estimate.nValues) ||
+     MulULL(estimate.nValues, sizeof(R8), &estimate.afBytes) ||
+     MulULL((unsigned long long)nSrf, sizeof(void *), &estimate.pointerBytes)) {
+    estimate.overflow = 1;
+    return estimate;
+  }
+
+  if(estimate.afBytes > ULLONG_MAX - estimate.pointerBytes) {
+    estimate.overflow = 1;
+    return estimate;
+  }
+  estimate.totalBytes = estimate.afBytes + estimate.pointerBytes;
+  return estimate;
+}
+
+static void FormatBytes(I1 *buffer, size_t size, unsigned long long bytes)
+{
+  snprintf(buffer, size, "%llu bytes (%.3f GiB)",
+           bytes, (double)bytes / VIEW3D_GIB);
+}
+
+static void TrimNewline(I1 *text)
+{
+  I1 *p;
+  for(p=text; *p; p++) {
+    if(*p == '\n' || *p == '\r') {
+      *p = '\0';
+      return;
+    }
+  }
+}
+
+static IX ReadULLFile(const I1 *path, unsigned long long *value)
+{
+  FILE *fp;
+  I1 buffer[128];
+  I1 *endp;
+  unsigned long long parsed;
+
+  fp = fopen(path, "r");
+  if(!fp) {
+    return 0;
+  }
+  if(!fgets(buffer, sizeof(buffer), fp)) {
+    fclose(fp);
+    return 0;
+  }
+  fclose(fp);
+  TrimNewline(buffer);
+  if(strcmp(buffer, "max") == 0) {
+    return 0;
+  }
+
+  errno = 0;
+  parsed = strtoull(buffer, &endp, 10);
+  if(errno != 0 || endp == buffer || parsed >= VIEW3D_CGROUP_UNLIMITED) {
+    return 0;
+  }
+  *value = parsed;
+  return 1;
+}
+
+static IX JoinCgroupPath(I1 *out, size_t outSize, const I1 *mount,
+                         const I1 *cgroupPath, const I1 *fileName)
+{
+  int n;
+  if(strcmp(cgroupPath, "/") == 0) {
+    n = snprintf(out, outSize, "%s/%s", mount, fileName);
+  } else {
+    n = snprintf(out, outSize, "%s%s/%s", mount, cgroupPath, fileName);
+  }
+  return n > 0 && (size_t)n < outSize;
+}
+
+static IX TryCgroupMemoryFiles(const I1 *mount, const I1 *cgroupPath,
+                               const I1 *limitName, const I1 *currentName,
+                               unsigned long long *limit,
+                               unsigned long long *current,
+                               I1 *source, size_t sourceSize)
+{
+  I1 limitPath[VIEW3D_PATH_BUFSIZE];
+  I1 currentPath[VIEW3D_PATH_BUFSIZE];
+
+  if(!JoinCgroupPath(limitPath, sizeof(limitPath), mount, cgroupPath, limitName)) {
+    return 0;
+  }
+  if(!ReadULLFile(limitPath, limit)) {
+    return 0;
+  }
+
+  *current = 0;
+  if(JoinCgroupPath(currentPath, sizeof(currentPath), mount, cgroupPath, currentName)) {
+    ReadULLFile(currentPath, current);
+  }
+  snprintf(source, sourceSize, "%s", limitPath);
+  return 1;
+}
+
+static IX ReadCgroupMemoryLimit(unsigned long long *limit,
+                                unsigned long long *current,
+                                I1 *source, size_t sourceSize)
+{
+  FILE *fp;
+  I1 line[VIEW3D_PATH_BUFSIZE];
+  IX found = 0;
+
+  fp = fopen("/proc/self/cgroup", "r");
+  if(!fp) {
+    return 0;
+  }
+
+  while(fgets(line, sizeof(line), fp)) {
+    I1 *first = strchr(line, ':');
+    I1 *second = first ? strchr(first + 1, ':') : NULL;
+    I1 *controllers;
+    I1 *cgroupPath;
+
+    if(!first || !second) {
+      continue;
+    }
+    *second = '\0';
+    controllers = first + 1;
+    cgroupPath = second + 1;
+    TrimNewline(cgroupPath);
+
+    if(controllers[0] == '\0') {
+      found = TryCgroupMemoryFiles("/sys/fs/cgroup", cgroupPath,
+                                   "memory.max", "memory.current",
+                                   limit, current, source, sourceSize);
+    } else if(strstr(controllers, "memory")) {
+      found = TryCgroupMemoryFiles("/sys/fs/cgroup/memory", cgroupPath,
+                                   "memory.limit_in_bytes", "memory.usage_in_bytes",
+                                   limit, current, source, sourceSize);
+    }
+    if(found) {
+      break;
+    }
+  }
+
+  fclose(fp);
+  return found;
+}
+
+static IX ReadEnvDenseLimit(unsigned long long *limit, I1 *source, size_t sourceSize)
+{
+  const I1 *value;
+  I1 *endp;
+  double gib;
+  unsigned long long bytes;
+
+  value = getenv("VIEW3D_MAX_DENSE_MATRIX_BYTES");
+  if(value && *value) {
+    errno = 0;
+    bytes = strtoull(value, &endp, 10);
+    if(errno == 0 && endp != value && bytes > 0) {
+      *limit = bytes;
+      snprintf(source, sourceSize, "VIEW3D_MAX_DENSE_MATRIX_BYTES");
+      return 1;
+    }
+  }
+
+  value = getenv("VIEW3D_MAX_DENSE_MATRIX_GIB");
+  if(value && *value) {
+    errno = 0;
+    gib = strtod(value, &endp);
+    if(errno == 0 && endp != value && gib > 0.0 &&
+       gib < (double)ULLONG_MAX / VIEW3D_GIB) {
+      *limit = (unsigned long long)(gib * VIEW3D_GIB);
+      snprintf(source, sourceSize, "VIEW3D_MAX_DENSE_MATRIX_GIB");
+      return 1;
+    }
+  }
+
+  return 0;
+}
+
+static IX DenseGuardDisabled(void)
+{
+  const I1 *value = getenv("VIEW3D_DISABLE_DENSE_MEMORY_GUARD");
+  return value && strcmp(value, "1") == 0;
+}
+
+static IX SparseDirectDisabled(void)
+{
+  const I1 *value = getenv("VIEW3D_DISABLE_SPARSE_DIRECT");
+  return value && strcmp(value, "1") == 0;
+}
+
+static IX CanUseSparseDirect(const VFCTRL *vfCtrl, IX nSrf, const IX *base,
+                             const IX *cmbn, const SRFDAT3D *srf)
+{
+  IX n;
+
+  if(SparseDirectDisabled()) {
+    return 0;
+  }
+  if(vfCtrl->outFormat != 2 || vfCtrl->row || vfCtrl->col ||
+     vfCtrl->enclosure || vfCtrl->emittances || vfCtrl->nMaskSrf) {
+    return 0;
+  }
+  for(n=1; n<=nSrf; n++) {
+    if(base[n] || cmbn[n] || srf[n].type != RSRF) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static void PrintDenseAFEstimate(FILE *fp, IX nSrf, const VFCTRL *vfCtrl,
+                                 const DENSE_AF_ESTIMATE *estimate)
+{
+  I1 afText[96], ptrText[96], totalText[96];
+
+  fprintf(fp, "\nView3D dense AF matrix estimate:\n");
+  fprintf(fp, "  radiating surfaces: %d\n", nSrf);
+  if(estimate->overflow) {
+    fprintf(fp, "  dense AF storage: overflow while estimating\n");
+    return;
+  }
+
+  FormatBytes(afText, sizeof(afText), estimate->afBytes);
+  FormatBytes(ptrText, sizeof(ptrText), estimate->pointerBytes);
+  FormatBytes(totalText, sizeof(totalText), estimate->totalBytes);
+  fprintf(fp, "  triangular AF entries: %llu\n", estimate->nValues);
+  fprintf(fp, "  AF value storage: %s\n", afText);
+  fprintf(fp, "  AF row pointer storage: %s\n", ptrText);
+  fprintf(fp, "  minimum dense AF allocation: %s\n", totalText);
+  if(vfCtrl->outFormat == 2) {
+    fprintf(fp,
+      "  NOTE: out=2 writes sparse output; dense AF is only needed by the legacy path.\n");
+  }
+}
+
+static void CheckDenseAFGuard(IX nSrf, const VFCTRL *vfCtrl,
+                              const DENSE_AF_ESTIMATE *estimate)
+{
+  unsigned long long limit = 0;
+  unsigned long long current = 0;
+  unsigned long long available;
+  unsigned long long allowed;
+  I1 source[VIEW3D_PATH_BUFSIZE] = "";
+  I1 limitText[96], currentText[96], availableText[96], allowedText[96], totalText[96];
+  IX haveLimit;
+  IX envLimit;
+
+  (void)nSrf;
+  (void)vfCtrl;
+
+  if(estimate->overflow) {
+    fprintf(stderr, "View3D dense-memory guard: AF matrix estimate overflowed.\n");
+    error(3, __FILE__, __LINE__,
+          "Dense AF matrix estimate overflowed before allocation");
+  }
+
+  if(DenseGuardDisabled()) {
+    fprintf(stderr,
+            "View3D dense-memory guard disabled by VIEW3D_DISABLE_DENSE_MEMORY_GUARD=1\n");
+    fprintf(_ulog,
+            "View3D dense-memory guard disabled by VIEW3D_DISABLE_DENSE_MEMORY_GUARD=1\n");
+    return;
+  }
+
+  envLimit = ReadEnvDenseLimit(&limit, source, sizeof(source));
+  haveLimit = envLimit ||
+    ReadCgroupMemoryLimit(&limit, &current, source, sizeof(source));
+
+  if(!haveLimit) {
+    fprintf(stderr,
+            "View3D dense-memory guard: no cgroup or environment limit detected.\n");
+    fprintf(_ulog,
+            "View3D dense-memory guard: no cgroup or environment limit detected.\n");
+    return;
+  }
+
+  if(envLimit) {
+    current = 0;
+    available = limit;
+    allowed = limit;
+  } else {
+    available = limit > current ? limit - current : 0;
+    allowed = (unsigned long long)((double)available * VIEW3D_GUARD_FRACTION);
+  }
+
+  FormatBytes(limitText, sizeof(limitText), limit);
+  FormatBytes(currentText, sizeof(currentText), current);
+  FormatBytes(availableText, sizeof(availableText), available);
+  FormatBytes(allowedText, sizeof(allowedText), allowed);
+  FormatBytes(totalText, sizeof(totalText), estimate->totalBytes);
+
+  fprintf(stderr, "View3D dense-memory guard:\n");
+  fprintf(stderr, "  limit source: %s\n", source);
+  fprintf(stderr, "  memory limit: %s\n", limitText);
+  if(!envLimit) {
+    fprintf(stderr, "  current memory usage: %s\n", currentText);
+    fprintf(stderr, "  available memory before AF allocation: %s\n", availableText);
+  }
+  fprintf(stderr, "  allowed dense AF allocation: %s\n", allowedText);
+  fprintf(stderr, "  estimated dense AF allocation: %s\n", totalText);
+
+  fprintf(_ulog, "View3D dense-memory guard:\n");
+  fprintf(_ulog, "  limit source: %s\n", source);
+  fprintf(_ulog, "  memory limit: %s\n", limitText);
+  if(!envLimit) {
+    fprintf(_ulog, "  current memory usage: %s\n", currentText);
+    fprintf(_ulog, "  available memory before AF allocation: %s\n", availableText);
+  }
+  fprintf(_ulog, "  allowed dense AF allocation: %s\n", allowedText);
+  fprintf(_ulog, "  estimated dense AF allocation: %s\n", totalText);
+
+  if(estimate->totalBytes > allowed) {
+    fprintf(stderr,
+      "View3D dense-memory guard: estimated dense AF allocation exceeds the limit.\n");
+    fprintf(stderr,
+      "Set VIEW3D_DISABLE_DENSE_MEMORY_GUARD=1 to force the legacy allocation anyway.\n");
+    error(3, __FILE__, __LINE__,
+      "Estimated dense AF allocation %s exceeds allowed allocation %s",
+      totalText, allowedText);
+  }
+}
+
 IX main(IX argc, I1 **argv)
   {
   I1 inFile[_MAX_PATH]=""; /* input file name */
@@ -90,7 +454,7 @@ IX main(IX argc, I1 **argv)
                         converting V3MAIN to a subroutine */
   SRFDAT3D *srf;   /* vector of surface data structures [1:nSrf] */
   VFCTRL vfCtrl;   /* VF calculation control parameters - avoid globals */
-  R8 **AF;         /* triangular array of area*view factor values [1:nSrf][] */
+  R8 **AF = NULL;  /* triangular array of area*view factor values [1:nSrf][] */
   R4 *area;        /* vector of surface areas [1:nSrf] */
   R4 *emit;        /* vector of surface emittances [1:nSrf] */
   IX *base;        /* vector of base surface numbers [1:nSrf] */
@@ -104,6 +468,7 @@ IX main(IX argc, I1 **argv)
   IX nSrf0;        /* initial number of surfaces */
   IX encl;         /* 1 = surfaces form enclosure */
   IX n, flag;
+  IX sparseDirect = 0;
 
   if(argc != 3) {
       usage(stderr);
@@ -315,6 +680,7 @@ IX main(IX argc, I1 **argv)
     fputs("\n", _ulog);
   }
   fflush(_ulog);
+  sparseDirect = CanUseSparseDirect(&vfCtrl, nSrf0, base, cmbn, srf);
 
   if(vfCtrl.row) {
     AF = Alc_MC(vfCtrl.row, vfCtrl.row, 1, nSrf0, sizeof(R8), __FILE__, __LINE__);
@@ -325,7 +691,25 @@ IX main(IX argc, I1 **argv)
       fprintf(stderr, "Computing view factors for surface %d\n\n",
               vfCtrl.row);
     }
+  } else if(sparseDirect) {
+    DENSE_AF_ESTIMATE afEstimate = DenseAFEstimate(nSrf0);
+    PrintDenseAFEstimate(stderr, nSrf0, &vfCtrl, &afEstimate);
+    PrintDenseAFEstimate(_ulog, nSrf0, &vfCtrl, &afEstimate);
+    fflush(stderr);
+    fflush(_ulog);
+    fprintf(stderr,
+            "Using direct sparse output; dense AF allocation skipped.\n");
+    fprintf(_ulog,
+            "Using direct sparse output; dense AF allocation skipped.\n");
+    fprintf(stderr, "Computing sparse view factors for all %d surfaces\n\n", nSrf0);
   } else {
+    DENSE_AF_ESTIMATE afEstimate = DenseAFEstimate(nSrf0);
+    PrintDenseAFEstimate(stderr, nSrf0, &vfCtrl, &afEstimate);
+    PrintDenseAFEstimate(_ulog, nSrf0, &vfCtrl, &afEstimate);
+    fflush(stderr);
+    fflush(_ulog);
+    CheckDenseAFGuard(nSrf0, &vfCtrl, &afEstimate);
+
     time1 = CPUtime(0.0);
     AF = Alc_MSR(1, nSrf0, sizeof(R8), __FILE__, __LINE__);
     time1 = CPUtime(time1);
@@ -345,7 +729,11 @@ IX main(IX argc, I1 **argv)
   }
   time1 = CPUtime(0.0);
 
-  View3D(srf, base, possibleObstr, AF, &vfCtrl);  /*** view factor calculation ***/
+  if(sparseDirect) {
+    View3DSparse(srf, base, possibleObstr, area, outFile, &vfCtrl);
+  } else {
+    View3D(srf, base, possibleObstr, AF, &vfCtrl);  /*** view factor calculation ***/
+  }
 
   //fprintf(_ulog, "\n%7.2f seconds to compute view factors\n", CPUtime(time1));
 
@@ -361,6 +749,10 @@ IX main(IX argc, I1 **argv)
   FreeTmpVertMem();  /* free polygon overlap vertices */
   FreePolygonMem();
   Fre_V(xyz, 1, vfCtrl.nVertices, sizeof(VERTEX3D), __FILE__, __LINE__);
+
+  if(sparseDirect) {
+    goto FreeMemory;
+  }
 
   if(vfCtrl.row) {
     IX n=vfCtrl.row,m=vfCtrl.col;
@@ -540,10 +932,12 @@ IX main(IX argc, I1 **argv)
 #endif
 
 FreeMemory:
-  if(vfCtrl.row) {
-    Fre_MC(AF, vfCtrl.row, vfCtrl.row, 1, nSrf0, sizeof(R8), __FILE__, __LINE__);
-  } else {
-    Fre_MSR((void **)AF, 1, nSrf0, sizeof(R8), __FILE__, __LINE__);
+  if(AF) {
+    if(vfCtrl.row) {
+      Fre_MC(AF, vfCtrl.row, vfCtrl.row, 1, nSrf0, sizeof(R8), __FILE__, __LINE__);
+    } else {
+      Fre_MSR((void **)AF, 1, nSrf0, sizeof(R8), __FILE__, __LINE__);
+    }
   }
   Fre_V(srf, 1, vfCtrl.nAllSrf, sizeof(SRFDAT3D), __FILE__, __LINE__);
   Fre_V(cmbn, 1, nSrf0, sizeof(IX), __FILE__, __LINE__);

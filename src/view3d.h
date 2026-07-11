@@ -255,6 +255,8 @@ void ReportAF(const IX nSrf, const IX encl, const I1 *title, I1 ** name,
 /* 3-D view factor functions */
 void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,R8 **AF,
             VFCTRL *vfCtrl);
+void View3DSparse(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
+                  const R4 *area, const I1 *fileName, VFCTRL *vfCtrl);
 IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfn, SRFDATNM *srfm,
                        IX *los, VFCTRL *vfCtrl);
 
@@ -326,6 +328,7 @@ HCVE *GetVrtEdgeHC(void);
 void NewPolygonStack(void);
 POLY *TopOfPolygonStack(void);
 void InitTmpVertMem(void);
+IX TmpVertMemInitialized(void);
 void FreeTmpVertMem(void);
 void InitPolygonMem(const R8 epsDist, const R8 epsArea);
 void FreePolygonMem(void);
