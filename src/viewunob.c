@@ -31,6 +31,9 @@
 
 #include <stdio.h>
 #include <math.h>  /* prototypes: atan, cos, fabs, log, sqrt */
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "types.h"
 #include "view3d.h"
 #include "prtyp.h"
@@ -50,6 +53,15 @@ EDGEDCS *_rc2; /* edge DirCos of surface 2 */
 EDGEDIV **_dv1;  /* edge divisions of surface 1 */
 EDGEDIV **_dv2;  /* edge divisions of surface 2 */
 I4 _usedV1LIpart=0L;  /* number of calls to V1LIpart() */
+static IX _maxRC1;    /* max number of values in RC1 */
+static IX _maxRC2;    /* max number of values in RC2 */
+static IX _maxDV1;    /* max number of values in DV1 */
+static IX _maxDV2;    /* max number of values in DV2 */
+
+#ifdef _OPENMP
+#pragma omp threadprivate(_rc1, _rc2, _dv1, _dv2, _usedV1LIpart)
+#pragma omp threadprivate(_maxRC1, _maxRC2, _maxDV1, _maxDV2)
+#endif
 
 /***  ViewUnobstructed.c  ****************************************************/
 
@@ -606,27 +618,32 @@ R8 ViewALI(const IX nv1, const VERTEX3D *v1,
 
 void ViewsInit(IX maxDiv, IX init)
 {
-  static IX maxRC1;    /* max number of values in RC1 */
-  static IX maxRC2;    /* max number of values in RC2 */
-  static IX maxDV1;    /* max number of values in DV1 */
-  static IX maxDV2;    /* max number of values in DV2 */
-
   if(init) {
-    maxRC1 = MAXNV1;
-    _rc1 = Alc_V(0, maxRC1, sizeof(EDGEDCS), __FILE__, __LINE__);
-    maxDV1 = maxDiv - 1;
-    _dv1 = Alc_MC(0, maxRC1, 0, maxDV1, sizeof(EDGEDIV), __FILE__, __LINE__);
-    maxRC2 = _maxNVT;  // MAXNVT @@@ needs work; 2005/11/02;
-    _rc2 = Alc_V(0, maxRC2, sizeof(EDGEDCS), __FILE__, __LINE__);
-    maxDV2 = maxDiv - 1;
-    _dv2 = Alc_MC(0, maxRC2, 0, maxDV2, sizeof(EDGEDIV), __FILE__, __LINE__);
+    _maxRC1 = MAXNV1;
+    _rc1 = Alc_V(0, _maxRC1, sizeof(EDGEDCS), __FILE__, __LINE__);
+    _maxDV1 = maxDiv - 1;
+    _dv1 = Alc_MC(0, _maxRC1, 0, _maxDV1, sizeof(EDGEDIV), __FILE__, __LINE__);
+    _maxRC2 = _maxNVT;  // MAXNVT @@@ needs work; 2005/11/02;
+    _rc2 = Alc_V(0, _maxRC2, sizeof(EDGEDCS), __FILE__, __LINE__);
+    _maxDV2 = maxDiv - 1;
+    _dv2 = Alc_MC(0, _maxRC2, 0, _maxDV2, sizeof(EDGEDIV), __FILE__, __LINE__);
   } else {
-    Fre_MC(_dv2, 0, maxRC2, 0, maxDV2, sizeof(EDGEDIV), __FILE__, __LINE__);
-    Fre_V(_rc2, 0, maxRC2, sizeof(EDGEDCS), __FILE__, __LINE__);
-    Fre_MC(_dv1, 0, maxRC1, 0, maxDV1, sizeof(EDGEDIV), __FILE__, __LINE__);
-    Fre_V(_rc1, 0, maxRC1, sizeof(EDGEDCS), __FILE__, __LINE__);
-    fprintf(_ulog, "Total line integral points evaluated:    %8lu\n",
-            _usedV1LIpart);
+    Fre_MC(_dv2, 0, _maxRC2, 0, _maxDV2, sizeof(EDGEDIV), __FILE__, __LINE__);
+    Fre_V(_rc2, 0, _maxRC2, sizeof(EDGEDCS), __FILE__, __LINE__);
+    Fre_MC(_dv1, 0, _maxRC1, 0, _maxDV1, sizeof(EDGEDIV), __FILE__, __LINE__);
+    Fre_V(_rc1, 0, _maxRC1, sizeof(EDGEDCS), __FILE__, __LINE__);
+    _dv2 = NULL;
+    _rc2 = NULL;
+    _dv1 = NULL;
+    _rc1 = NULL;
+#ifdef _OPENMP
+    if(!omp_in_parallel()) {
+#endif
+      fprintf(_ulog, "Total line integral points evaluated:    %8lu\n",
+              _usedV1LIpart);
+#ifdef _OPENMP
+    }
+#endif
   }
 
 }  /* end ViewsInit */

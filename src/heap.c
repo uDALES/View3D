@@ -120,9 +120,15 @@ void *Alc_E(I4 length, I1 *file, IX line)
 
 #if( MEMTEST > 0 )
   p = (U1 *)malloc(length+8);
+# ifdef _OPENMP
+# pragma omp atomic
+# endif
   _bytesAllocated += length+8;
 #else
   p = (U1 *)malloc(length);
+# ifdef _OPENMP
+# pragma omp atomic
+# endif
   _bytesAllocated += length;
 #endif
 
@@ -264,8 +270,14 @@ void *Fre_E(void *pm, UX length, I1 *file, IX line)
 #endif
 
 #if( MEMTEST > 0 )
+# ifdef _OPENMP
+# pragma omp atomic
+# endif
   _bytesFreed += length+8;
 #else
+# ifdef _OPENMP
+# pragma omp atomic
+# endif
   _bytesFreed += length;
 #endif
   free(p);

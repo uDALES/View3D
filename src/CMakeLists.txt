@@ -28,6 +28,13 @@ set(HDRS prtyp.h
 
 add_executable(view3d ${HDRS} ${SRCS})
 
+find_package(OpenMP)
+if(OpenMP_C_FOUND)
+    set_target_properties(view3d PROPERTIES
+        COMPILE_FLAGS "${OpenMP_C_FLAGS}")
+    target_link_libraries(view3d ${OpenMP_C_FLAGS})
+endif()
+
 if(NOT MSVC)
     target_link_libraries(view3d m)
 endif()
