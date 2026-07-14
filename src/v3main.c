@@ -271,18 +271,6 @@ static IX ReadEnvDenseLimit(unsigned long long *limit, I1 *source, size_t source
   const I1 *value;
   I1 *endp;
   double gib;
-  unsigned long long bytes;
-
-  value = getenv("VIEW3D_MAX_DENSE_MATRIX_BYTES");
-  if(value && *value) {
-    errno = 0;
-    bytes = strtoull(value, &endp, 10);
-    if(errno == 0 && endp != value && bytes > 0) {
-      *limit = bytes;
-      snprintf(source, sourceSize, "VIEW3D_MAX_DENSE_MATRIX_BYTES");
-      return 1;
-    }
-  }
 
   value = getenv("VIEW3D_MAX_DENSE_MATRIX_GIB");
   if(value && *value) {
