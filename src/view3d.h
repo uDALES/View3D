@@ -308,6 +308,9 @@ IX CylinderRadiusTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM, IX *los,
                       R8 distNM, IX nProb);
 IX OrientationTest(SRFDAT3D *srf, SRFDATNM *srfn, SRFDATNM *srfm,
                    VFCTRL *vfCtrl, IX *los, IX nProb);
+IX OrientationTestWithScratch(SRFDAT3D *srf, SRFDATNM *srfn, SRFDATNM *srfm,
+                              VFCTRL *vfCtrl, IX *los, IX nProb,
+                              IX *nRelS, IX *mRelS);
 IX OrientationTestN(SRFDAT3D *srf, IX N, VFCTRL *vfCtrl, IX *possibleObstr,
                     IX nPossObstr);
 void SelfObstructionClip(SRFDATNM *srfn);

@@ -91,6 +91,11 @@ typedef struct sparsevf_context {
 
 static SPARSEVF_CONTEXT *_sparseVF = NULL;
 
+static IX ProjectionDirectionWithScratch(SRFDAT3D *srf, SRFDATNM *srfN,
+                                         SRFDATNM *srfM, IX *probableObstr,
+                                         VFCTRL *vfCtrl, const IX *nRelS,
+                                         const IX *mRelS);
+
 static IX SparseVFCompare(const void *a, const void *b)
 {
   const SPARSEVF_ENTRY *ea = (const SPARSEVF_ENTRY *)a;
@@ -317,7 +322,8 @@ static void SparseStatsLog(const VIEW3D_SPARSE_STATS *stats)
 static void View3DComputeSparseRow(SRFDAT3D *srf, const IX *base,
                                    const IX *possibleObstr, const R4 *area,
                                    VFCTRL *vfCtrl, IX *possibleObstrN,
-                                   IX *probableObstr, IX *maxSrfT,
+                                   IX *probableObstr, IX *nRelS, IX *mRelS,
+                                   IX *maxSrfT,
                                    SPARSEVF_CONTEXT *sparseCtx,
                                    VIEW3D_SPARSE_STATS *stats, IX n)
 {
@@ -388,8 +394,9 @@ static void View3DComputeSparseRow(SRFDAT3D *srf, const IX *base,
         nProb = BoxTest(srf, &srfN, &srfM, vfCtrl, probableObstr, nProb);
       }
       if(nProb) {
-        nProb = OrientationTest(srf, &srfN, &srfM,
-                                vfCtrl, probableObstr, nProb);
+        nProb = OrientationTestWithScratch(srf, &srfN, &srfM, vfCtrl,
+                                           probableObstr, nProb,
+                                           nRelS, mRelS);
       }
       vfCtrl->nProbObstr = nProb;
 
@@ -408,8 +415,9 @@ static void View3DComputeSparseRow(SRFDAT3D *srf, const IX *base,
         IX j, nSubSrf;
         R8 calcAF = 0.0;
 
-        if(ProjectionDirection(srf, &srfN, &srfM,
-                               probableObstr, vfCtrl) > 0) {
+        if(ProjectionDirectionWithScratch(srf, &srfN, &srfM,
+                                          probableObstr, vfCtrl,
+                                          nRelS, mRelS) > 0) {
           srf1 = &srfN;
           srf2 = &srfM;
         } else {
@@ -510,8 +518,9 @@ static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
     IX maxSrfT = 4;
     IX *possibleObstrN;
     IX *probableObstr;
+    IX *nRelS;
+    IX *mRelS;
     IX hadTmpMem;
-    SRFDAT3D *threadSrf;
     VFCTRL localCtrl = *vfCtrl;
 
     memset(&threadStats[tid], 0, sizeof(VIEW3D_SPARSE_STATS));
@@ -537,16 +546,16 @@ static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
                            __FILE__, __LINE__);
     probableObstr = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX),
                           __FILE__, __LINE__);
-    threadSrf = Alc_V(1, vfCtrl->nAllSrf, sizeof(SRFDAT3D),
-                      __FILE__, __LINE__);
-    memcpy(threadSrf + 1, srf + 1, vfCtrl->nAllSrf * sizeof(SRFDAT3D));
+    nRelS = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
+    mRelS = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
     localCtrl.srfOT = Alc_V(0, maxSrfT, sizeof(SRFDAT3X),
                             __FILE__, __LINE__);
 
 #pragma omp for schedule(dynamic,1)
     for(n=1; n<=vfCtrl->nRadSrf; n++) {
-      View3DComputeSparseRow(threadSrf, base, possibleObstr, area, &localCtrl,
-                             possibleObstrN, probableObstr, &maxSrfT,
+      View3DComputeSparseRow(srf, base, possibleObstr, area, &localCtrl,
+                             possibleObstrN, probableObstr, nRelS, mRelS,
+                             &maxSrfT,
                              &threadSparse[tid], &threadStats[tid], n);
     }
 
@@ -557,8 +566,8 @@ static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
           __FILE__, __LINE__);
     Fre_V(possibleObstrN, 1, vfCtrl->nAllSrf, sizeof(IX),
           __FILE__, __LINE__);
-    Fre_V(threadSrf, 1, vfCtrl->nAllSrf, sizeof(SRFDAT3D),
-          __FILE__, __LINE__);
+    Fre_V(mRelS, 1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
+    Fre_V(nRelS, 1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
     ViewsInit(4, 0);
     if(tid != 0) {
       FreePolygonMem();
@@ -1020,13 +1029,26 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
  *  Return direction indicator: 1 = N to M, -1 = M to N.
  */
 
-IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
-                       IX *probableObstr, VFCTRL *vfCtrl)
+static IX ProjectionRelN(SRFDAT3D *srf, const IX *nRelS, IX k)
+{
+  return nRelS ? nRelS[k] : srf[k].NrelS;
+}
+
+static IX ProjectionRelM(SRFDAT3D *srf, const IX *mRelS, IX k)
+{
+  return mRelS ? mRelS[k] : srf[k].MrelS;
+}
+
+static IX ProjectionDirectionCore(SRFDAT3D *srf, SRFDATNM *srfN,
+                                  SRFDATNM *srfM, IX *probableObstr,
+                                  VFCTRL *vfCtrl, const IX *nRelS,
+                                  const IX *mRelS)
 /* srf  - data for all surfaces.
  * srfN - data for surface N.
  * srfM - data for surface M.
  * probableObstr  - list of probable obstructing surfaces (input and revised for output).
  * vfCtrl - computation controls.
+ * nRelS/mRelS - optional scratch arrays for orientation relative to S.
  */
 {
   IX j, k;   /* surface number */
@@ -1059,14 +1081,14 @@ IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
     for(j=1; j<=vfCtrl->nProbObstr; j++) {
       R8 dist;
       k = probableObstr[j];
-      if(srf[k].NrelS >= 0) {
+      if(ProjectionRelN(srf, nRelS, k) >= 0) {
         VECTOR((&srfN->ctd), (&srf[k].ctd), (&v));
         dist = VDOT((&v), (&v));
         if(dist<sdtoN) {
           sdtoN = dist;
         }
       }
-      if(srf[k].MrelS >= 0) {
+      if(ProjectionRelM(srf, mRelS, k) >= 0) {
         VECTOR((&srfM->ctd), (&srf[k].ctd), (&v));
         dist = VDOT((&v), (&v));
         if(dist<sdtoM) {
@@ -1101,10 +1123,10 @@ IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
     IX nosN=0, nosM=0;   /* number of surfaces facing N or M */
     for(j=1; j<=vfCtrl->nProbObstr; j++) {
       k = probableObstr[j];
-      if(srf[k].NrelS >= 0) {
+      if(ProjectionRelN(srf, nRelS, k) >= 0) {
         nosN++;
       }
-      if(srf[k].MrelS >= 0) {
+      if(ProjectionRelM(srf, mRelS, k) >= 0) {
         nosM++;
       }
     }
@@ -1127,14 +1149,14 @@ IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
   k = 0;         /* eliminate probableObstr surfaces facing wrong direction */
   if(direction > 0) { /* projections from N toward M */
     for(j=1; j<=vfCtrl->nProbObstr; j++) {
-      if(srf[probableObstr[j]].MrelS >= 0) {
+      if(ProjectionRelM(srf, mRelS, probableObstr[j]) >= 0) {
         probableObstr[++k] = probableObstr[j];
       }
     }
   }
   if(direction < 0) { /* projections from M toward N */
     for(j=1; j<=vfCtrl->nProbObstr; j++) {
-      if(srf[probableObstr[j]].NrelS >= 0) {
+      if(ProjectionRelN(srf, nRelS, probableObstr[j]) >= 0) {
         probableObstr[++k] = probableObstr[j];
       }
     }
@@ -1143,7 +1165,23 @@ IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
 
   return direction;
 
-}  /*  end of ProjectionDirection  */
+}  /*  end of ProjectionDirectionCore  */
+
+IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
+                       IX *probableObstr, VFCTRL *vfCtrl)
+{
+  return ProjectionDirectionCore(srf, srfN, srfM, probableObstr, vfCtrl,
+                                 NULL, NULL);
+}
+
+static IX ProjectionDirectionWithScratch(SRFDAT3D *srf, SRFDATNM *srfN,
+                                         SRFDATNM *srfM, IX *probableObstr,
+                                         VFCTRL *vfCtrl, const IX *nRelS,
+                                         const IX *mRelS)
+{
+  return ProjectionDirectionCore(srf, srfN, srfM, probableObstr, vfCtrl,
+                                 nRelS, mRelS);
+}
 
 /***  ViewMethod.c  **********************************************************/
 

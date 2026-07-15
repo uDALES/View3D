@@ -378,18 +378,22 @@ IX ConeRadiusTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
 
 /*  Orientation tests to reduce the list of possible obstructs  */
 
-IX OrientationTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
-                   VFCTRL *vfCtrl, IX *possibleObstr, IX nPossObstr)
+static IX OrientationTestCore(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
+                              VFCTRL *vfCtrl, IX *possibleObstr,
+                              IX nPossObstr, IX *nRelS, IX *mRelS)
 /* srf  - data for all surfaces.
  * srfN - data for surface N.
  * srfM - data for surface M.
  * possibleObstr  - list of possible obstructing surfaces (output).
  * nPossObsrt  - number of possible obstructing surfaces
+ * nRelS/mRelS - optional scratch arrays for orientation relative to S.
  */
 {
   R8 dot, eps; /* dot product and test value */
   IX infront;  /* true if a vertex of surface #2 is in front of surface 1 */
   IX behind;   /* true if a vertex of surface #2 is behind surface 1 */
+  IX relN;     /* orientation of N relative to surface K */
+  IX relM;     /* orientation of M relative to surface K */
   IX nv;      /* number of vertices */
   IX n;       /* vertex number */
   IX i, k;    /* surface number */
@@ -432,7 +436,12 @@ IX OrientationTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
       if(dot >  eps) infront = 1;
       if(dot < -eps) behind = 1;
     }
-    srf[k].NrelS = infront - behind;
+    relN = infront - behind;
+    if(nRelS) {
+      nRelS[k] = relN;
+    } else {
+      srf[k].NrelS = relN;
+    }
     if(infront + behind == 0) {
       continue;   /* coplanar surfaces */
     }
@@ -443,16 +452,21 @@ IX OrientationTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
       if(dot >  eps) infront = 1;
       if(dot < -eps) behind = 1;
     }
-    srf[k].MrelS = infront - behind;
+    relM = infront - behind;
+    if(mRelS) {
+      mRelS[k] = relM;
+    } else {
+      srf[k].MrelS = relM;
+    }
     if(infront + behind == 0) {
       continue;   /* coplanar surfaces */
     }
 #ifdef DEBUG
-    fprintf(_ulog, "NrelS %d, MrelS %d\n", srf[k].NrelS, srf[k].MrelS);
+    fprintf(_ulog, "NrelS %d, MrelS %d\n", relN, relM);
 #endif
     /* no obstruction if N & M in front of K */
     /* no obstruction if N & M behind K */
-    if(srf[k].NrelS * srf[k].MrelS > 0) {
+    if(relN * relM > 0) {
       continue;
     }
 
@@ -466,7 +480,22 @@ IX OrientationTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
 
   return nPoss;
 
-}  /*  end of OrientationTest  */
+}  /*  end of OrientationTestCore  */
+
+IX OrientationTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
+                   VFCTRL *vfCtrl, IX *possibleObstr, IX nPossObstr)
+{
+  return OrientationTestCore(srf, srfN, srfM, vfCtrl, possibleObstr,
+                             nPossObstr, NULL, NULL);
+}
+
+IX OrientationTestWithScratch(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
+                              VFCTRL *vfCtrl, IX *possibleObstr,
+                              IX nPossObstr, IX *nRelS, IX *mRelS)
+{
+  return OrientationTestCore(srf, srfN, srfM, vfCtrl, possibleObstr,
+                             nPossObstr, nRelS, mRelS);
+}
 
 /***  OrientationTestN.c  *********************************************************/
 
