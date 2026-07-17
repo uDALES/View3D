@@ -86,7 +86,7 @@ IX error(IX severity, I1 *file, IX line, ...)
 
 /***  LongCon.c  *************************************************************/
 
-/*  Use ANSI functions to convert a \0 terminated string to a long integer.
+/*  Use ANSI functions to convert a \0 terminated string to an I4 integer.
  *  Return 1 if string is invalid, 0 if valid.
  *  Global errno will indicate overflow.
  *  Used in place of atol() because of error processing.  */
@@ -94,7 +94,7 @@ IX error(IX severity, I1 *file, IX line, ...)
 IX LongCon(I1 *str, I4 *i)
 {
   I1 *endptr;
-  I4 value;
+  long value;
   IX eflag=0;
 #if( !__GNUC__)
   extern IX errno;
@@ -112,10 +112,14 @@ IX LongCon(I1 *str, I4 *i)
   }
 #endif
 
+  if(value > INT32_MAX || value < INT32_MIN) {
+    eflag = 1;
+  }
+
   if(eflag) {
     *i = 0L;
   } else {
-    *i = value;
+    *i = (I4)value;
   }
   return eflag;
   

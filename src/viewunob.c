@@ -639,8 +639,8 @@ void ViewsInit(IX maxDiv, IX init)
 #ifdef _OPENMP
     if(!omp_in_parallel()) {
 #endif
-      fprintf(_ulog, "Total line integral points evaluated:    %8lu\n",
-              _usedV1LIpart);
+      fprintf(_ulog, "Total line integral points evaluated:    %8ld\n",
+              (long)_usedV1LIpart);
 #ifdef _OPENMP
     }
 #endif

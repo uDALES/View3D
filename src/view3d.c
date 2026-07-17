@@ -300,18 +300,18 @@ static void SparseStatsLog(const VIEW3D_SPARSE_STATS *stats)
           stats->bins[0][5], stats->bins[1][5], stats->bins[2][5],
           stats->bins[3][5], bins4fix);
   fprintf(_ulog, "Adaptive line integral evaluations used: %8lu\n",
-          stats->usedV1LIadapt);
+          (unsigned long)stats->usedV1LIadapt);
   fprintf(_ulog, "\nSurface pairs with obstructed views:   %10u\n",
           stats->nAFwO);
   if(stats->nAFwO > 0) {
     fprintf(_ulog, "Average number of obstructions per pair:   %6.2f\n",
             (R8)stats->nObstr / (R8)stats->nAFwO);
     fprintf(_ulog, "Adaptive viewpoint evaluations used:   %10lu\n",
-            stats->usedVObs);
+            (unsigned long)stats->usedVObs);
     fprintf(_ulog, "Adaptive viewpoint evaluations lost:   %10lu\n",
-            stats->wastedVObs);
+            (unsigned long)stats->wastedVObs);
     fprintf(_ulog, "Non-zero viewpoint evaluations:        %10lu\n",
-            stats->totVpt);
+            (unsigned long)stats->totVpt);
     if(stats->totVpt) {
       fprintf(_ulog, "Average number of polygons per viewpoint:  %6.2f\n\n",
               (R8)stats->totPoly / (R8)stats->totVpt);
@@ -986,17 +986,17 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
           bins[0][5], bins[1][5], bins[2][5], bins[3][5], bins[4][5]);
   ViewsInit(4, 0);
   fprintf(_ulog, "Adaptive line integral evaluations used: %8lu\n",
-          vfCtrl->usedV1LIadapt);
+          (unsigned long)vfCtrl->usedV1LIadapt);
   fprintf(_ulog, "\nSurface pairs with obstructed views:   %10u\n", nAFwO);
   if(nAFwO>0) {
     fprintf(_ulog, "Average number of obstructions per pair:   %6.2f\n",
             (R8)nObstr / (R8)nAFwO);
     fprintf(_ulog, "Adaptive viewpoint evaluations used:   %10lu\n",
-            vfCtrl->usedVObs);
+            (unsigned long)vfCtrl->usedVObs);
     fprintf(_ulog, "Adaptive viewpoint evaluations lost:   %10lu\n",
-            vfCtrl->wastedVObs);
+            (unsigned long)vfCtrl->wastedVObs);
     fprintf(_ulog, "Non-zero viewpoint evaluations:        %10lu\n",
-            vfCtrl->totVpt);
+            (unsigned long)vfCtrl->totVpt);
     /***fprintf(_ulog, "Number of 1AI point-polygon evaluations: %8u\n",
       vfCtrl->totPoly);***/
     fprintf(_ulog, "Average number of polygons per viewpoint:  %6.2f\n\n",
