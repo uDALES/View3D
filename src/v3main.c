@@ -104,10 +104,20 @@ static IX MulULL(unsigned long long a, unsigned long long b,
   return 0;
 }
 
+static IX AddULL(unsigned long long a, unsigned long long b,
+                 unsigned long long *result)
+{
+  if(a > ULLONG_MAX - b) {
+    return 1;
+  }
+  *result = a + b;
+  return 0;
+}
+
 static DENSE_AF_ESTIMATE DenseAFEstimate(IX nSrf)
 {
   DENSE_AF_ESTIMATE estimate;
-  unsigned long long a, b;
+  unsigned long long a, b, n, allocatedValues, pointerSlots;
 
   memset(&estimate, 0, sizeof(DENSE_AF_ESTIMATE));
   if(nSrf < 1) {
@@ -115,17 +125,20 @@ static DENSE_AF_ESTIMATE DenseAFEstimate(IX nSrf)
     return estimate;
   }
 
-  if((unsigned long long)nSrf % 2 == 0) {
-    a = (unsigned long long)nSrf / 2;
-    b = (unsigned long long)nSrf + 1;
+  n = (unsigned long long)nSrf;
+  if(n % 2 == 0) {
+    a = n / 2;
+    b = n + 1;
   } else {
-    a = (unsigned long long)nSrf;
-    b = ((unsigned long long)nSrf + 1) / 2;
+    a = n;
+    b = (n + 1) / 2;
   }
 
   if(MulULL(a, b, &estimate.nValues) ||
-     MulULL(estimate.nValues, sizeof(R8), &estimate.afBytes) ||
-     MulULL((unsigned long long)nSrf, sizeof(void *), &estimate.pointerBytes)) {
+     AddULL(estimate.nValues, n, &allocatedValues) ||
+     MulULL(allocatedValues, sizeof(R8), &estimate.afBytes) ||
+     AddULL(n, 1, &pointerSlots) ||
+     MulULL(pointerSlots, sizeof(void *), &estimate.pointerBytes)) {
     estimate.overflow = 1;
     return estimate;
   }

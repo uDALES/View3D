@@ -81,11 +81,10 @@ int main(void)
             include_directories(${OpenMP_C_INCLUDE_DIRS})
         endif()
         set_target_properties(view3d PROPERTIES
-            COMPILE_FLAGS "${OpenMP_C_FLAGS}")
+            COMPILE_FLAGS "${OpenMP_C_FLAGS}"
+            LINK_FLAGS "${OpenMP_C_FLAGS}")
         if(OpenMP_C_LIBRARIES)
             target_link_libraries(view3d ${OpenMP_C_LIBRARIES})
-        else()
-            target_link_libraries(view3d ${OpenMP_C_FLAGS})
         endif()
     else()
         message(WARNING

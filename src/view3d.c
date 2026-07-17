@@ -120,7 +120,7 @@ static void SparseVFAdd(SPARSEVF_CONTEXT *ctx, IX row, IX col, R8 value)
   SPARSEVF_ENTRY *entries;
   size_t newCapacity;
 
-  if(value < SPARSE_VF_THRESHOLD) {
+  if(!(value >= SPARSE_VF_THRESHOLD)) {
     return;
   }
   if(ctx->count == ctx->capacity) {
@@ -142,7 +142,7 @@ static void SparseVFAdd(SPARSEVF_CONTEXT *ctx, IX row, IX col, R8 value)
 static void SparseVFStorePairTo(SPARSEVF_CONTEXT *ctx, const R4 *area,
                                 IX n, IX m, R8 AF)
 {
-  if(!ctx || AF <= 0.0) {
+  if(!ctx || !(AF > 0.0)) {
     return;
   }
   SparseVFAdd(ctx, n, m, AF / (R8)area[n]);
