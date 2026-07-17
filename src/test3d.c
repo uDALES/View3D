@@ -49,6 +49,7 @@ extern IX _list;    /* output control, higher value = more output */
 extern I1 _string[LINELEN];  /* buffer for a character string */
 extern FILE *_ulog; /* log file */
 
+/* Avoid OpenMP overhead for small possible-obstruction lists. */
 #define POSOBSTR_OPENMP_MIN_SURFACES 2048
 
 /***  AddMaskSrf.c  **********************************************************/
