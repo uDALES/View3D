@@ -295,10 +295,22 @@ void *Fre_E(void *pm, UX length, I1 *file, IX line)
 
 I4 MemNet(I1 *msg)
 {
-  I4 netBytes=_bytesAllocated-_bytesFreed;
+  I4 bytesAllocated;
+  I4 bytesFreed;
+  I4 netBytes;
+
+#ifdef _OPENMP
+# pragma omp atomic read
+#endif
+  bytesAllocated = _bytesAllocated;
+#ifdef _OPENMP
+# pragma omp atomic read
+#endif
+  bytesFreed = _bytesFreed;
+  netBytes=bytesAllocated-bytesFreed;
 
   fprintf(_ulog, "%s: %ld bytes allocated, %ld freed, %ld net\n",
-          msg, (long)_bytesAllocated, (long)_bytesFreed, (long)netBytes);
+          msg, (long)bytesAllocated, (long)bytesFreed, (long)netBytes);
   fflush(_ulog);
 
   return netBytes;

@@ -60,6 +60,21 @@ R8 _sli1;   /* use SLI if relSep > _sli1 */
 #pragma omp threadprivate(_row, _col)
 #endif
 
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+
+#if defined(__SANITIZE_THREAD__) || __has_feature(thread_sanitizer)
+/* Some OpenMP runtimes do not expose barriers to ThreadSanitizer. */
+extern void __tsan_acquire(void *addr);
+extern void __tsan_release(void *addr);
+#define VIEW3D_TSAN_ACQUIRE(addr) __tsan_acquire((void *)(addr))
+#define VIEW3D_TSAN_RELEASE(addr) __tsan_release((void *)(addr))
+#else
+#define VIEW3D_TSAN_ACQUIRE(addr) ((void)0)
+#define VIEW3D_TSAN_RELEASE(addr) ((void)0)
+#endif
+
 #define SPARSE_VF_THRESHOLD 5.0e-7
 
 typedef struct view3d_sparse_stats {
@@ -494,6 +509,7 @@ static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
   SPARSEVF_CONTEXT *threadSparse;
   VIEW3D_SPARSE_STATS *threadStats;
   VIEW3D_SPARSE_STATS mergedStats;
+  I1 *threadDone;
   IX nThreads = requestedThreads;
   IX t;
 
@@ -501,7 +517,8 @@ static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
   memset(&mergedStats, 0, sizeof(VIEW3D_SPARSE_STATS));
   threadSparse = calloc(nThreads, sizeof(SPARSEVF_CONTEXT));
   threadStats = calloc(nThreads, sizeof(VIEW3D_SPARSE_STATS));
-  if(!threadSparse || !threadStats) {
+  threadDone = calloc(nThreads, sizeof(I1));
+  if(!threadSparse || !threadStats || !threadDone) {
     error(3, __FILE__, __LINE__, "Failed to allocate OpenMP sparse contexts");
   }
 
@@ -575,8 +592,12 @@ static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
         FreeTmpVertMem();
       }
     }
+    VIEW3D_TSAN_RELEASE(&threadDone[tid]);
   }
 
+  for(t=0; t<nThreads; t++) {
+    VIEW3D_TSAN_ACQUIRE(&threadDone[t]);
+  }
   fputc('\n', stderr);
   for(t=0; t<nThreads; t++) {
     SparseStatsMerge(&mergedStats, &threadStats[t]);
@@ -595,6 +616,7 @@ static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
           (unsigned long)merged.count);
   SparseVFWrite(&merged, fileName);
   free(merged.entries);
+  free(threadDone);
   free(threadStats);
   free(threadSparse);
 }
