@@ -63,6 +63,13 @@ VERTEX2D *_rightVrt; /* coordinates of vertices to right of edge */
 VERTEX2D *_tempVrt;  /* coordinates of temporary polygon */
 IX *_u=NULL;  /* +1 = vertex left of edge; -1 = vertex right of edge */
 
+#ifdef _OPENMP
+#pragma omp threadprivate(_memPoly, _memVertEdge, _nextFreeVE, _nextFreePD)
+#pragma omp threadprivate(_nextUsedPD, _vertedgeCount, _polyCount)
+#pragma omp threadprivate(_epsDist, _epsArea, _leftVrt, _rightVrt)
+#pragma omp threadprivate(_tempVrt, _u)
+#endif
+
 /*  Extensive use is made of 'homogeneous coordinates' (HC) which are not 
  *  familiar to most engineers.  The important properties of HC are 
  *  summarized below:
@@ -545,7 +552,16 @@ void FreeTmpVertMem(void)
   Fre_V(_tempVrt, 0, _maxNVT, sizeof(VERTEX2D), __FILE__, __LINE__);
   Fre_V(_rightVrt, 0, _maxNVT, sizeof(VERTEX2D), __FILE__, __LINE__);
   Fre_V(_leftVrt, 0, _maxNVT, sizeof(VERTEX2D), __FILE__, __LINE__);
+  _u = NULL;
+  _tempVrt = NULL;
+  _rightVrt = NULL;
+  _leftVrt = NULL;
 }  /*  end FreeTmpVertMem  */
+
+IX TmpVertMemInitialized(void)
+{
+  return _u != NULL;
+}
 
 /***  InitTmpVertMem.c  ******************************************************/
 

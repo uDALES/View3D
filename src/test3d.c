@@ -29,8 +29,12 @@
 /******************************************************************************/
 
 #include <stdio.h>
+#include <stdlib.h> /* prototype: atoi, getenv */
 #include <string.h> /* prototype: memcpy */
 #include <math.h>   /* prototype: fabs */
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "types.h" 
 #include "view3d.h"
 #include "prtyp.h" 
@@ -44,6 +48,9 @@
 extern IX _list;    /* output control, higher value = more output */
 extern I1 _string[LINELEN];  /* buffer for a character string */
 extern FILE *_ulog; /* log file */
+
+/* Avoid OpenMP overhead for small possible-obstruction lists. */
+#define POSOBSTR_OPENMP_MIN_SURFACES 2048
 
 /***  AddMaskSrf.c  **********************************************************/
 
@@ -372,18 +379,22 @@ IX ConeRadiusTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
 
 /*  Orientation tests to reduce the list of possible obstructs  */
 
-IX OrientationTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
-                   VFCTRL *vfCtrl, IX *possibleObstr, IX nPossObstr)
+static IX OrientationTestCore(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
+                              VFCTRL *vfCtrl, IX *possibleObstr,
+                              IX nPossObstr, IX *nRelS, IX *mRelS)
 /* srf  - data for all surfaces.
  * srfN - data for surface N.
  * srfM - data for surface M.
  * possibleObstr  - list of possible obstructing surfaces (output).
  * nPossObsrt  - number of possible obstructing surfaces
+ * nRelS/mRelS - optional scratch arrays for orientation relative to S.
  */
 {
   R8 dot, eps; /* dot product and test value */
   IX infront;  /* true if a vertex of surface #2 is in front of surface 1 */
   IX behind;   /* true if a vertex of surface #2 is behind surface 1 */
+  IX relN;     /* orientation of N relative to surface K */
+  IX relM;     /* orientation of M relative to surface K */
   IX nv;      /* number of vertices */
   IX n;       /* vertex number */
   IX i, k;    /* surface number */
@@ -426,7 +437,12 @@ IX OrientationTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
       if(dot >  eps) infront = 1;
       if(dot < -eps) behind = 1;
     }
-    srf[k].NrelS = infront - behind;
+    relN = infront - behind;
+    if(nRelS) {
+      nRelS[k] = relN;
+    } else {
+      srf[k].NrelS = relN;
+    }
     if(infront + behind == 0) {
       continue;   /* coplanar surfaces */
     }
@@ -437,16 +453,21 @@ IX OrientationTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
       if(dot >  eps) infront = 1;
       if(dot < -eps) behind = 1;
     }
-    srf[k].MrelS = infront - behind;
+    relM = infront - behind;
+    if(mRelS) {
+      mRelS[k] = relM;
+    } else {
+      srf[k].MrelS = relM;
+    }
     if(infront + behind == 0) {
       continue;   /* coplanar surfaces */
     }
 #ifdef DEBUG
-    fprintf(_ulog, "NrelS %d, MrelS %d\n", srf[k].NrelS, srf[k].MrelS);
+    fprintf(_ulog, "NrelS %d, MrelS %d\n", relN, relM);
 #endif
     /* no obstruction if N & M in front of K */
     /* no obstruction if N & M behind K */
-    if(srf[k].NrelS * srf[k].MrelS > 0) {
+    if(relN * relM > 0) {
       continue;
     }
 
@@ -460,7 +481,22 @@ IX OrientationTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
 
   return nPoss;
 
-}  /*  end of OrientationTest  */
+}  /*  end of OrientationTestCore  */
+
+IX OrientationTest(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
+                   VFCTRL *vfCtrl, IX *possibleObstr, IX nPossObstr)
+{
+  return OrientationTestCore(srf, srfN, srfM, vfCtrl, possibleObstr,
+                             nPossObstr, NULL, NULL);
+}
+
+IX OrientationTestWithScratch(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
+                              VFCTRL *vfCtrl, IX *possibleObstr,
+                              IX nPossObstr, IX *nRelS, IX *mRelS)
+{
+  return OrientationTestCore(srf, srfN, srfM, vfCtrl, possibleObstr,
+                             nPossObstr, nRelS, mRelS);
+}
 
 /***  OrientationTestN.c  *********************************************************/
 
@@ -799,6 +835,113 @@ void DumpOS(I1 *title, const IX nos, IX *listObstr)
 /*  Set list of possible view obstructing surfaces.
  *  Return number of possible view obstructing surfaces.  */
 
+static IX IsPossibleObstructionType(IX type)
+{
+  return type == RSRF || type == OBSO;
+}
+
+static IX SurfaceMayObstruct(IX ns, IX nSrf, SRFDAT3D *srf)
+{
+  IX n;        /* surface number */
+  IX j;        /* vertex number */
+  IX infront;  /* true if a vertex is in front of surface ns */
+  IX behind;   /* true if a vertex is behind surface ns */
+  R8 dot, eps; /* dot product and test value */
+
+  if(!IsPossibleObstructionType(srf[ns].type)) {
+    return 0;
+  }
+
+  eps = 1.0e-5f * srf[ns].rc;
+  infront = behind = 0;
+  for(n=nSrf; n; n--) {
+    for(j=0; j<srf[n].nv; j++) {
+      dot = VDOTW((srf[n].v[j]), (&srf[ns].dc));
+      if(dot > eps) {
+        infront = 1;
+      }
+      if(dot < -eps) {
+        behind = 1;
+      }
+    }
+    if(infront && behind) {
+      return 1;
+    }
+  }
+
+  return 0;
+}
+
+static void InsertPossibleObstruction(IX ns, SRFDAT3D *srf,
+                                      IX *possibleObstr, IX *npos)
+{
+  IX n;
+
+  *npos += 1;
+  for(n=*npos; n>1; n--) { /* insertion sort: largest surfaces first */
+    if(srf[possibleObstr[n-1]].area < srf[ns].area) {
+      possibleObstr[n] = possibleObstr[n-1];
+    } else {
+      break;
+    }
+  }
+  possibleObstr[n] = ns;
+}
+
+#ifdef _OPENMP
+static IX SetPosObstrOpenMPDisabled(void)
+{
+  const I1 *value = getenv("VIEW3D_DISABLE_OPENMP");
+  return value && strcmp(value, "1") == 0;
+}
+
+static IX SetPosObstrRequestedThreads(void)
+{
+  const I1 *value = getenv("VIEW3D_NUM_THREADS");
+  IX nThreads;
+
+  if(SetPosObstrOpenMPDisabled()) {
+    return 1;
+  }
+  if(value && *value) {
+    nThreads = atoi(value);
+    return nThreads > 0 ? nThreads : 1;
+  }
+  nThreads = omp_get_max_threads();
+  return nThreads > 0 ? nThreads : 1;
+}
+
+static IX SetPosObstrMinParallelSurfaces(void)
+{
+  return POSOBSTR_OPENMP_MIN_SURFACES;
+}
+
+static IX SetPosObstr3DParallel(IX nSrf, SRFDAT3D *srf, IX *possibleObstr,
+                                IX nThreads)
+{
+  IX ns;       /* surface number */
+  IX npos=0;   /* number of possible view obstructing surfaces */
+  IX *mayObstruct;
+
+  mayObstruct = Alc_V(1, nSrf, sizeof(IX), __FILE__, __LINE__);
+  memset(mayObstruct+1, 0, nSrf*sizeof(IX));
+
+#pragma omp parallel for schedule(dynamic,1) num_threads(nThreads)
+  for(ns=1; ns<=nSrf; ns++) {
+    mayObstruct[ns] = SurfaceMayObstruct(ns, nSrf, srf);
+  }
+
+  for(ns=nSrf; ns; ns--) { /* preserve original insertion order */
+    if(mayObstruct[ns]) {
+      InsertPossibleObstruction(ns, srf, possibleObstr, &npos);
+    }
+  }
+
+  Fre_V(mayObstruct, 1, nSrf, sizeof(IX), __FILE__, __LINE__);
+  return npos;
+}
+#endif
+
 IX SetPosObstr3D(IX nSrf, SRFDAT3D *srf, IX *possibleObstr)
 /* nSrf;  total number of surfaces (RSRF and OBSO)
  * srf;   vector of surface data [1:nSrf]
@@ -806,48 +949,19 @@ IX SetPosObstr3D(IX nSrf, SRFDAT3D *srf, IX *possibleObstr)
  */
 {
   IX ns;       /* surface number */
-  IX n;        /* surface number */
-  IX j;        /* vertex number */
-  IX infront;  /* true if a vertex is in front of surface ns */
-  IX behind;   /* true if a vertex is behind surface ns */
-  R8 dot, eps; /* dot product and test value */
   IX npos=0;   /* number of possible view obstructing surfaces */
+#ifdef _OPENMP
+  IX nThreads = SetPosObstrRequestedThreads();
+  IX minParallelSurfaces = SetPosObstrMinParallelSurfaces();
+
+  if(nThreads > 1 && nSrf >= minParallelSurfaces) {
+    return SetPosObstr3DParallel(nSrf, srf, possibleObstr, nThreads);
+  }
+#endif
 
   for(ns=nSrf; ns; ns--) { /* reverse order for obstruction surfaces first */
-    if(srf[ns].type != RSRF && srf[ns].type != OBSO) {
-      continue;
-    }
-    eps = 1.0e-5f * srf[ns].rc;
-    infront = behind = 0;
-    for(n=nSrf; n; n--) {
-      if(srf[ns].type != RSRF && srf[ns].type != OBSO) {
-        continue;
-      }
-      for(j=0; j<srf[n].nv; j++) {
-        dot = VDOTW((srf[n].v[j]), (&srf[ns].dc));
-        if(dot > eps) {
-          infront = 1;
-        }
-        if(dot < -eps) {
-          behind = 1;
-        }
-      }
-      if(infront && behind) {
-        break;
-      }
-    }  /* end n loop */
-
-    if(n) {                   /* some vertices in front and some behind */
-                              /* surface ns ==> ns may obstruct a view. */
-      npos += 1;
-      for(n=npos; n>1; n--) { /* insertion sort: largest surfaces first */
-        if(srf[possibleObstr[n-1]].area < srf[ns].area) {
-          possibleObstr[n] = possibleObstr[n-1];
-        } else {
-          break;
-        }
-      }
-      possibleObstr[n] = ns;
+    if(SurfaceMayObstruct(ns, nSrf, srf)) {
+      InsertPossibleObstruction(ns, srf, possibleObstr, &npos);
     }
   }
 

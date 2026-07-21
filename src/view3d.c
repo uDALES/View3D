@@ -34,6 +34,9 @@
 #include <string.h> /* prototype: memcpy */
 #include <math.h>   /* prototypes: fabs, sqrt */
 #include <float.h>  /* define: FLT_EPSILON */
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "types.h"
 #include "view3d.h"
 #include "prtyp.h"
@@ -52,6 +55,601 @@ R8 _sai4;   /* use SAI if rcRatio > 4 and relSep > _sai4 */
 R8 _sai10;  /* use SAI if rcRatio > 10 and relSep > _sai10 */
 R8 _dai1;   /* use DAI if relSep > _dai1 */
 R8 _sli1;   /* use SLI if relSep > _sli1 */
+
+#ifdef _OPENMP
+#pragma omp threadprivate(_row, _col)
+#endif
+
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+
+#if defined(__SANITIZE_THREAD__) || __has_feature(thread_sanitizer)
+/* Some OpenMP runtimes do not expose barriers to ThreadSanitizer. */
+extern void __tsan_acquire(void *addr);
+extern void __tsan_release(void *addr);
+#define VIEW3D_TSAN_ACQUIRE(addr) __tsan_acquire((void *)(addr))
+#define VIEW3D_TSAN_RELEASE(addr) __tsan_release((void *)(addr))
+#else
+#define VIEW3D_TSAN_ACQUIRE(addr) ((void)0)
+#define VIEW3D_TSAN_RELEASE(addr) ((void)0)
+#endif
+
+#define SPARSE_VF_THRESHOLD 5.0e-7
+
+typedef struct view3d_sparse_stats {
+  UX nAF0;
+  UX nAFnO;
+  UX nAFwO;
+  UX nObstr;
+  UX bins[5][6];
+  U4 usedV1LIadapt;
+  U4 usedVObs;
+  U4 wastedVObs;
+  U4 totPoly;
+  U4 totVpt;
+  IX failConverge;
+} VIEW3D_SPARSE_STATS;
+
+typedef struct sparsevf_entry {
+  IX row;
+  IX col;
+  R8 value;
+} SPARSEVF_ENTRY;
+
+typedef struct sparsevf_context {
+  SPARSEVF_ENTRY *entries;
+  size_t count;
+  size_t capacity;
+  const R4 *area;
+} SPARSEVF_CONTEXT;
+
+static SPARSEVF_CONTEXT *_sparseVF = NULL;
+
+static IX ProjectionDirectionWithScratch(SRFDAT3D *srf, SRFDATNM *srfN,
+                                         SRFDATNM *srfM, IX *probableObstr,
+                                         VFCTRL *vfCtrl, const IX *nRelS,
+                                         const IX *mRelS);
+
+static IX SparseVFCompare(const void *a, const void *b)
+{
+  const SPARSEVF_ENTRY *ea = (const SPARSEVF_ENTRY *)a;
+  const SPARSEVF_ENTRY *eb = (const SPARSEVF_ENTRY *)b;
+  if(ea->row < eb->row) {
+    return -1;
+  }
+  if(ea->row > eb->row) {
+    return 1;
+  }
+  if(ea->col < eb->col) {
+    return -1;
+  }
+  if(ea->col > eb->col) {
+    return 1;
+  }
+  return 0;
+}
+
+static void SparseVFAdd(SPARSEVF_CONTEXT *ctx, IX row, IX col, R8 value)
+{
+  SPARSEVF_ENTRY *entries;
+  size_t newCapacity;
+
+  if(!(value >= SPARSE_VF_THRESHOLD)) {
+    return;
+  }
+  if(ctx->count == ctx->capacity) {
+    newCapacity = ctx->capacity ? 2 * ctx->capacity : 1024;
+    entries = (SPARSEVF_ENTRY *)realloc(ctx->entries,
+                                        newCapacity * sizeof(SPARSEVF_ENTRY));
+    if(!entries) {
+      error(3, __FILE__, __LINE__, "Failed to allocate sparse view factor entries");
+    }
+    ctx->entries = entries;
+    ctx->capacity = newCapacity;
+  }
+  ctx->entries[ctx->count].row = row;
+  ctx->entries[ctx->count].col = col;
+  ctx->entries[ctx->count].value = value;
+  ctx->count += 1;
+}
+
+static void SparseVFStorePairTo(SPARSEVF_CONTEXT *ctx, const R4 *area,
+                                IX n, IX m, R8 AF)
+{
+  if(!ctx || !(AF > 0.0)) {
+    return;
+  }
+  SparseVFAdd(ctx, n, m, AF / (R8)area[n]);
+  SparseVFAdd(ctx, m, n, AF / (R8)area[m]);
+}
+
+static void SparseVFStorePair(IX n, IX m, R8 AF)
+{
+  if(!_sparseVF) {
+    return;
+  }
+  SparseVFStorePairTo(_sparseVF, _sparseVF->area, n, m, AF);
+}
+
+static void SparseVFAppend(SPARSEVF_CONTEXT *dst, SPARSEVF_CONTEXT *src)
+{
+  SPARSEVF_ENTRY *entries;
+  size_t newCapacity;
+
+  if(src->count == 0) {
+    return;
+  }
+  if(dst->count > (size_t)-1 - src->count) {
+    error(3, __FILE__, __LINE__, "Sparse view factor entry count overflow");
+  }
+  if(dst->count + src->count > dst->capacity) {
+    newCapacity = dst->capacity ? dst->capacity : 1024;
+    while(newCapacity < dst->count + src->count) {
+      if(newCapacity > (size_t)-1 / 2) {
+        newCapacity = dst->count + src->count;
+        break;
+      }
+      newCapacity *= 2;
+    }
+    entries = (SPARSEVF_ENTRY *)realloc(dst->entries,
+                                        newCapacity * sizeof(SPARSEVF_ENTRY));
+    if(!entries) {
+      error(3, __FILE__, __LINE__, "Failed to allocate merged sparse entries");
+    }
+    dst->entries = entries;
+    dst->capacity = newCapacity;
+  }
+  memcpy(dst->entries + dst->count, src->entries,
+         src->count * sizeof(SPARSEVF_ENTRY));
+  dst->count += src->count;
+  free(src->entries);
+  src->entries = NULL;
+  src->count = 0;
+  src->capacity = 0;
+}
+
+static void SparseVFWrite(SPARSEVF_CONTEXT *ctx, const I1 *fileName)
+{
+  FILE *vfout;
+  size_t i;
+
+  if(ctx->count > 1) {
+    qsort(ctx->entries, ctx->count, sizeof(SPARSEVF_ENTRY), SparseVFCompare);
+  }
+
+  vfout = fopen(fileName, "w");
+  if(!vfout) {
+    error(3, __FILE__, __LINE__, "Cannot open sparse output file \"%s\"", fileName);
+  }
+  for(i=0; i<ctx->count; i++) {
+    fprintf(vfout, "%d %d %.6f\n",
+            ctx->entries[i].row, ctx->entries[i].col, ctx->entries[i].value);
+  }
+  fclose(vfout);
+}
+
+#ifdef _OPENMP
+static IX View3DOpenMPDisabled(void)
+{
+  const I1 *value = getenv("VIEW3D_DISABLE_OPENMP");
+  return value && strcmp(value, "1") == 0;
+}
+
+static IX View3DRequestedThreads(void)
+{
+  const I1 *value = getenv("VIEW3D_NUM_THREADS");
+  IX nThreads;
+
+  if(View3DOpenMPDisabled()) {
+    return 1;
+  }
+  if(value && *value) {
+    nThreads = atoi(value);
+    return nThreads > 0 ? nThreads : 1;
+  }
+  nThreads = omp_get_max_threads();
+  return nThreads > 0 ? nThreads : 1;
+}
+#endif
+
+static void SparseStatsMerge(VIEW3D_SPARSE_STATS *dst,
+                             const VIEW3D_SPARSE_STATS *src)
+{
+  IX i, j;
+
+  dst->nAF0 += src->nAF0;
+  dst->nAFnO += src->nAFnO;
+  dst->nAFwO += src->nAFwO;
+  dst->nObstr += src->nObstr;
+  for(i=0; i<5; i++) {
+    for(j=0; j<6; j++) {
+      dst->bins[i][j] += src->bins[i][j];
+    }
+  }
+  dst->usedV1LIadapt += src->usedV1LIadapt;
+  dst->usedVObs += src->usedVObs;
+  dst->wastedVObs += src->wastedVObs;
+  dst->totPoly += src->totPoly;
+  dst->totVpt += src->totVpt;
+  if(src->failConverge) {
+    dst->failConverge = 1;
+  }
+}
+
+static void SparseStatsFromControl(VIEW3D_SPARSE_STATS *stats,
+                                   const VFCTRL *vfCtrl)
+{
+  stats->usedV1LIadapt = vfCtrl->usedV1LIadapt;
+  stats->usedVObs = vfCtrl->usedVObs;
+  stats->wastedVObs = vfCtrl->wastedVObs;
+  stats->totPoly = vfCtrl->totPoly;
+  stats->totVpt = vfCtrl->totVpt;
+  if(vfCtrl->failConverge) {
+    stats->failConverge = 1;
+  }
+}
+
+static void SparseStatsLog(const VIEW3D_SPARSE_STATS *stats)
+{
+  UX bins4fix;
+
+  fprintf(_ulog, "\nSurface pairs where F(i,j) must be zero: %8u\n",
+          stats->nAF0);
+  fprintf(_ulog, "\nSurface pairs without obstructed views:  %8u\n",
+          stats->nAFnO);
+  bins4fix = stats->bins[0][5] + stats->bins[1][5] +
+             stats->bins[2][5] + stats->bins[3][5];
+  fprintf(_ulog, "   nd %7s %7s %7s %7s %7s\n",
+          methods[0], methods[1], methods[2], methods[3], methods[4]);
+  fprintf(_ulog, "    2 %7u %7u %7u %7u %7u direct\n",
+          stats->bins[0][2], stats->bins[1][2], stats->bins[2][2],
+          stats->bins[3][2], stats->bins[4][2]);
+  fprintf(_ulog, "    3 %7u %7u %7u %7u\n",
+          stats->bins[0][3], stats->bins[1][3],
+          stats->bins[2][3], stats->bins[3][3]);
+  fprintf(_ulog, "    4 %7u %7u %7u %7u\n",
+          stats->bins[0][4], stats->bins[1][4],
+          stats->bins[2][4], stats->bins[3][4]);
+  fprintf(_ulog, "  fix %7u %7u %7u %7u %7u fixes\n",
+          stats->bins[0][5], stats->bins[1][5], stats->bins[2][5],
+          stats->bins[3][5], bins4fix);
+  fprintf(_ulog, "Adaptive line integral evaluations used: %8lu\n",
+          (unsigned long)stats->usedV1LIadapt);
+  fprintf(_ulog, "\nSurface pairs with obstructed views:   %10u\n",
+          stats->nAFwO);
+  if(stats->nAFwO > 0) {
+    fprintf(_ulog, "Average number of obstructions per pair:   %6.2f\n",
+            (R8)stats->nObstr / (R8)stats->nAFwO);
+    fprintf(_ulog, "Adaptive viewpoint evaluations used:   %10lu\n",
+            (unsigned long)stats->usedVObs);
+    fprintf(_ulog, "Adaptive viewpoint evaluations lost:   %10lu\n",
+            (unsigned long)stats->wastedVObs);
+    fprintf(_ulog, "Non-zero viewpoint evaluations:        %10lu\n",
+            (unsigned long)stats->totVpt);
+    if(stats->totVpt) {
+      fprintf(_ulog, "Average number of polygons per viewpoint:  %6.2f\n\n",
+              (R8)stats->totPoly / (R8)stats->totVpt);
+    }
+  }
+}
+
+static void View3DComputeSparseRow(SRFDAT3D *srf, const IX *base,
+                                   const IX *possibleObstr, const R4 *area,
+                                   VFCTRL *vfCtrl, IX *possibleObstrN,
+                                   IX *probableObstr, IX *nRelS, IX *mRelS,
+                                   IX *maxSrfT,
+                                   SPARSEVF_CONTEXT *sparseCtx,
+                                   VIEW3D_SPARSE_STATS *stats, IX n)
+{
+  IX m;
+  IX nPossN;
+  IX nProb;
+  IX mayView;
+  SRFDATNM srfN;
+  SRFDATNM srfM;
+  SRFDATNM *srf1;
+  SRFDATNM *srf2;
+  VECTOR3D vNM;
+  R8 distNM;
+  R8 minArea;
+
+  _row = n;
+  nPossN = vfCtrl->nPossObstr;
+  memcpy(possibleObstrN+1, possibleObstr+1, nPossN*sizeof(IX));
+  nPossN = OrientationTestN(srf, n, vfCtrl, possibleObstrN, nPossN);
+
+  for(m=1; m<n; m++) {
+    R8 AFnm = 0.0;
+    _col = m;
+
+    VECTOR((&srf[n].ctd), (&srf[m].ctd), (&vNM));
+    distNM = VLEN((&vNM));
+    if(distNM > vfCtrl->maxD) {
+      continue;
+    }
+
+    minArea = MIN(srf[n].area, srf[m].area);
+    mayView = SelfObstructionTest3D(srf+n, srf+m, &srfM);
+    if(mayView) {
+      mayView = SelfObstructionTest3D(srf+m, srf+n, &srfN);
+    }
+    if(mayView) {
+      if(srfN.area * srfM.area == 0.0) {
+        if(srfN.area + srfM.area == 0.0) {
+          IntersectionTest(&srfN, &srfM);
+          SelfObstructionClip(&srfN);
+          SelfObstructionClip(&srfM);
+        } else if(srfN.area == 0.0) {
+          SelfObstructionClip(&srfN);
+        } else if(srfM.area == 0.0) {
+          SelfObstructionClip(&srfM);
+        }
+      }
+
+      VECTOR((&srfN.ctd), (&srfM.ctd), (&vNM));
+      distNM = VLEN((&vNM));
+      if(distNM < 1.0e-5 * (srfN.rc + srfM.rc)) {
+        error(3, __FILE__, __LINE__, "Surfaces have same centroids in View3D");
+      }
+
+      nProb = nPossN;
+      memcpy(probableObstr+1, possibleObstrN+1, nProb*sizeof(IX));
+
+      if(srfN.area < 1.0e-4*srf[n].area ||
+         srfM.area < 1.0e-4*srf[m].area) {
+        nProb = 0;
+      }
+
+      if(nProb) {
+        nProb = ConeRadiusTest(srf, &srfN, &srfM,
+                               vfCtrl, probableObstr, nProb, distNM);
+      }
+      if(nProb) {
+        nProb = BoxTest(srf, &srfN, &srfM, vfCtrl, probableObstr, nProb);
+      }
+      if(nProb) {
+        nProb = OrientationTestWithScratch(srf, &srfN, &srfM, vfCtrl,
+                                           probableObstr, nProb,
+                                           nRelS, mRelS);
+      }
+      vfCtrl->nProbObstr = nProb;
+
+      {
+        IX j, k=0;
+        for(j=1; j<=nProb; j++) {
+          if(probableObstr[j] != n && probableObstr[j] != m) {
+            probableObstr[++k] = probableObstr[j];
+          }
+        }
+        nProb = k;
+      }
+
+      if(vfCtrl->nProbObstr) {
+        SRFDAT3X subs[5];
+        IX j, nSubSrf;
+        R8 calcAF = 0.0;
+
+        if(ProjectionDirectionWithScratch(srf, &srfN, &srfM,
+                                          probableObstr, vfCtrl,
+                                          nRelS, mRelS) > 0) {
+          srf1 = &srfN;
+          srf2 = &srfM;
+        } else {
+          srf1 = &srfM;
+          srf2 = &srfN;
+        }
+
+        if(vfCtrl->nProbObstr > *maxSrfT) {
+          Fre_V(vfCtrl->srfOT, 0, *maxSrfT, sizeof(SRFDAT3X),
+                __FILE__, __LINE__);
+          *maxSrfT = vfCtrl->nProbObstr + 4;
+          vfCtrl->srfOT = Alc_V(0, *maxSrfT, sizeof(SRFDAT3X),
+                                __FILE__, __LINE__);
+        }
+        CoordTrans3D(srf, srf1, srf2, probableObstr, vfCtrl);
+
+        nSubSrf = Subsurface(&vfCtrl->srf1T, subs);
+        for(vfCtrl->failRecursion=j=0; j<nSubSrf; j++) {
+          vfCtrl->epsAF = minArea * vfCtrl->epsAdap;
+          if(subs[j].nv == 3) {
+            calcAF += ViewTP(subs[j].v, subs[j].area, 0, vfCtrl);
+          } else {
+            calcAF += ViewRP(subs[j].v, subs[j].area, 0, vfCtrl);
+          }
+        }
+        AFnm = calcAF * srf2->rc * srf2->rc;
+        if(vfCtrl->failRecursion) {
+          vfCtrl->failConverge = 1;
+        }
+        stats->nObstr += vfCtrl->nProbObstr;
+        stats->nAFwO += 1;
+        vfCtrl->method = 5;
+      } else {
+        vfCtrl->method = 5;
+        vfCtrl->failViewALI = 0;
+        ViewMethod(&srfN, &srfM, distNM, vfCtrl);
+        vfCtrl->epsAF = minArea * vfCtrl->epsAdap;
+        AFnm = ViewUnobstructed(vfCtrl, n, m);
+        if(vfCtrl->failViewALI) {
+          vfCtrl->failConverge = 1;
+        }
+        if(vfCtrl->method < 5) {
+          stats->bins[vfCtrl->method][vfCtrl->nEdgeDiv] += 1;
+        }
+        stats->nAFnO += 1;
+      }
+    } else {
+      AFnm = 0.0;
+      stats->nAF0 += 1;
+      vfCtrl->method = 6;
+    }
+
+    if(srf[n].area > srf[m].area) {
+      if(AFnm < 1.0e-12 * srf[n].area) {
+        AFnm = 0.0;
+      }
+    } else {
+      if(AFnm < 1.0e-12 * srf[m].area) {
+        AFnm = 0.0;
+      }
+    }
+
+    SparseVFStorePairTo(sparseCtx, area, n, m, AFnm);
+  }
+}
+
+#ifdef _OPENMP
+static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
+                                 IX *possibleObstr, const R4 *area,
+                                 const I1 *fileName, VFCTRL *vfCtrl,
+                                 IX requestedThreads)
+{
+  SPARSEVF_CONTEXT merged;
+  SPARSEVF_CONTEXT *threadSparse;
+  VIEW3D_SPARSE_STATS *threadStats;
+  VIEW3D_SPARSE_STATS mergedStats;
+  I1 *threadDone;
+  IX nThreads = requestedThreads;
+  IX t;
+
+  memset(&merged, 0, sizeof(SPARSEVF_CONTEXT));
+  memset(&mergedStats, 0, sizeof(VIEW3D_SPARSE_STATS));
+  threadSparse = calloc(nThreads, sizeof(SPARSEVF_CONTEXT));
+  threadStats = calloc(nThreads, sizeof(VIEW3D_SPARSE_STATS));
+  threadDone = calloc(nThreads, sizeof(I1));
+  if(!threadSparse || !threadStats || !threadDone) {
+    error(3, __FILE__, __LINE__, "Failed to allocate OpenMP sparse contexts");
+  }
+
+  fprintf(stderr, "Using OpenMP direct sparse output with up to %d threads\n",
+          nThreads);
+  fprintf(_ulog, "Using OpenMP direct sparse output with up to %d threads\n",
+          nThreads);
+  InitViewMethod(vfCtrl);
+
+#pragma omp parallel num_threads(nThreads)
+  {
+    IX tid = omp_get_thread_num();
+    IX n;
+    IX maxSrfT = 4;
+    IX *possibleObstrN;
+    IX *probableObstr;
+    IX *nRelS;
+    IX *mRelS;
+    IX hadTmpMem;
+    VFCTRL localCtrl = *vfCtrl;
+
+    memset(&threadStats[tid], 0, sizeof(VIEW3D_SPARSE_STATS));
+    localCtrl.srfOT = NULL;
+    localCtrl.nProbObstr = 0;
+    localCtrl.usedV1LIadapt = 0;
+    localCtrl.failViewALI = 0;
+    localCtrl.failRecursion = 0;
+    localCtrl.wastedVObs = 0;
+    localCtrl.usedVObs = 0;
+    localCtrl.totPoly = 0;
+    localCtrl.totVpt = 0;
+    localCtrl.failConverge = 0;
+
+    hadTmpMem = TmpVertMemInitialized();
+    if(!hadTmpMem) {
+      InitTmpVertMem();
+    }
+    InitPolygonMem(0, 0);
+    ViewsInit(4, 1);
+
+    possibleObstrN = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX),
+                           __FILE__, __LINE__);
+    probableObstr = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX),
+                          __FILE__, __LINE__);
+    nRelS = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
+    mRelS = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
+    localCtrl.srfOT = Alc_V(0, maxSrfT, sizeof(SRFDAT3X),
+                            __FILE__, __LINE__);
+
+#pragma omp for schedule(dynamic,1)
+    for(n=1; n<=vfCtrl->nRadSrf; n++) {
+      View3DComputeSparseRow(srf, base, possibleObstr, area, &localCtrl,
+                             possibleObstrN, probableObstr, nRelS, mRelS,
+                             &maxSrfT,
+                             &threadSparse[tid], &threadStats[tid], n);
+    }
+
+    SparseStatsFromControl(&threadStats[tid], &localCtrl);
+    Fre_V(localCtrl.srfOT, 0, maxSrfT, sizeof(SRFDAT3X),
+          __FILE__, __LINE__);
+    Fre_V(probableObstr, 1, vfCtrl->nAllSrf, sizeof(IX),
+          __FILE__, __LINE__);
+    Fre_V(possibleObstrN, 1, vfCtrl->nAllSrf, sizeof(IX),
+          __FILE__, __LINE__);
+    Fre_V(mRelS, 1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
+    Fre_V(nRelS, 1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
+    ViewsInit(4, 0);
+    if(tid != 0) {
+      FreePolygonMem();
+      if(!hadTmpMem) {
+        FreeTmpVertMem();
+      }
+    }
+    VIEW3D_TSAN_RELEASE(&threadDone[tid]);
+  }
+
+  for(t=0; t<nThreads; t++) {
+    VIEW3D_TSAN_ACQUIRE(&threadDone[t]);
+  }
+  fputc('\n', stderr);
+  for(t=0; t<nThreads; t++) {
+    SparseStatsMerge(&mergedStats, &threadStats[t]);
+    SparseVFAppend(&merged, &threadSparse[t]);
+  }
+  merged.area = area;
+  SparseStatsLog(&mergedStats);
+  if(mergedStats.failConverge) {
+    error(1, __FILE__, __LINE__,
+          "Some calculations did not converge, see VIEW3D.LOG");
+  }
+
+  fprintf(stderr, "Sorting and writing %lu sparse view factor entries\n",
+          (unsigned long)merged.count);
+  fprintf(_ulog, "Sorting and writing %lu sparse view factor entries\n",
+          (unsigned long)merged.count);
+  SparseVFWrite(&merged, fileName);
+  free(merged.entries);
+  free(threadDone);
+  free(threadStats);
+  free(threadSparse);
+}
+#endif
+
+void View3DSparse(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
+                  const R4 *area, const I1 *fileName, VFCTRL *vfCtrl)
+{
+  SPARSEVF_CONTEXT ctx;
+#ifdef _OPENMP
+  IX nThreads = View3DRequestedThreads();
+
+  if(nThreads > 1 && vfCtrl->nRadSrf > 1) {
+    View3DSparseParallel(srf, base, possibleObstr, area, fileName,
+                         vfCtrl, nThreads);
+    return;
+  }
+#endif
+
+  memset(&ctx, 0, sizeof(SPARSEVF_CONTEXT));
+  ctx.area = area;
+  _sparseVF = &ctx;
+
+  View3D(srf, base, possibleObstr, NULL, vfCtrl);
+
+  _sparseVF = NULL;
+  fprintf(stderr, "Sorting and writing %lu sparse view factor entries\n",
+          (unsigned long)ctx.count);
+  fprintf(_ulog, "Sorting and writing %lu sparse view factor entries\n",
+          (unsigned long)ctx.count);
+  SparseVFWrite(&ctx, fileName);
+  free(ctx.entries);
+}
 
 /***  View3D.c  **************************************************************/
 
@@ -103,6 +701,11 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
   UX **bins;       /* for statistical summary */
   R8 nAFtot=1;     /* total number of view factors to compute */
   IX maxSrfT=4;    /* max number of participating (transformed) surfaces */
+
+  if(!AF && vfCtrl->nMaskSrf) {
+    error(3, __FILE__, __LINE__,
+          "Sparse direct View3D path does not support mask/null surfaces");
+  }
 
   maxSrfT = vfCtrl->nPossObstr + 1;
   nn = vfCtrl->nRadSrf;
@@ -164,7 +767,9 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
       R8 pctDone = 100 * (R8)(n-1)/(nn-1)*n/nn;
       fprintf(stderr, "\rSurface: %d; ~ %.1f %% complete", _row, pctDone);
     }
-    AF[n][n] = 0.0;
+    if(AF) {
+      AF[n][n] = 0.0;
+    }
     nPossN = vfCtrl->nPossObstr;  /* remove obstructions behind N */
     memcpy(possibleObstrN+1, possibleObstr+1, nPossN*sizeof(IX));
     nPossN = OrientationTestN(srf, n, vfCtrl, possibleObstrN, nPossN);
@@ -177,7 +782,8 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
     }
 
     for(m=m1; m<mm; m++) { /* compute view factor: row N, columns M */
-      if(vfCtrl->nMaskSrf && AF[n][m] >= 0.0) {
+      R8 AFnm = 0.0;
+      if(AF && vfCtrl->nMaskSrf && AF[n][m] >= 0.0) {
         continue;
       }
       if(m == n) {
@@ -321,10 +927,10 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
               calcAF += ViewRP(subs[j].v, subs[j].area, 0, vfCtrl);
             }
           }
-          AF[n][m] = calcAF * srf2->rc * srf2->rc;   /* area scaling factor */
+          AFnm = calcAF * srf2->rc * srf2->rc;   /* area scaling factor */
           if(vfCtrl->failRecursion) {
             fprintf(_ulog, " row %d, col %d,  recursion did not converge, AF %g\n",
-                    _row, _col, AF[n][m]);
+                    _row, _col, AFnm);
             vfCtrl->failConverge = 1;
           }
           nObstr += vfCtrl->nProbObstr;
@@ -342,10 +948,10 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
           ViewMethod(&srfN, &srfM, distNM, vfCtrl);
           //        minArea = MIN(srfN.area, srfM.area);
           vfCtrl->epsAF = minArea * vfCtrl->epsAdap;
-          AF[n][m] = ViewUnobstructed(vfCtrl, _row, _col);
+          AFnm = ViewUnobstructed(vfCtrl, _row, _col);
           if(vfCtrl->failViewALI) {
             fprintf(_ulog, " row %d, col %d,  line integral did not converge, AF %g\n",
-                    _row, _col, AF[n][m]);
+                    _row, _col, AFnm);
             vfCtrl->failConverge = 1;
           }
           if(vfCtrl->method<5) { // ???
@@ -354,24 +960,30 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
           nAFnO += 1;
         }
       } else {         /* view not possible */
-        AF[n][m] = 0.0;
+        AFnm = 0.0;
         nAF0 += 1;
         vfCtrl->method = 6;
       }
 
       if(srf[n].area > srf[m].area) { /* remove very small values */
-        if(AF[n][m] < 1.0e-12 * srf[n].area) {
-          AF[n][m] = 0.0;
+        if(AFnm < 1.0e-12 * srf[n].area) {
+          AFnm = 0.0;
         }
       } else {
-        if(AF[n][m] < 1.0e-12 * srf[m].area) {
-          AF[n][m] = 0.0;
+        if(AFnm < 1.0e-12 * srf[m].area) {
+          AFnm = 0.0;
         }
+      }
+
+      if(AF) {
+        AF[n][m] = AFnm;
+      } else {
+        SparseVFStorePair(n, m, AFnm);
       }
 
       if(_list>0 && vfCtrl->row) {
         fprintf(_ulog, " AF(%d,%d): %.7e %.7e %.7e %s\n", _row, _col,
-                AF[n][m], AF[n][m] / srf[n].area, AF[n][m] / srf[m].area,
+                AFnm, AFnm / srf[n].area, AFnm / srf[m].area,
                 methods[vfCtrl->method]);
         fflush(_ulog);
       }
@@ -396,17 +1008,17 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
           bins[0][5], bins[1][5], bins[2][5], bins[3][5], bins[4][5]);
   ViewsInit(4, 0);
   fprintf(_ulog, "Adaptive line integral evaluations used: %8lu\n",
-          vfCtrl->usedV1LIadapt);
+          (unsigned long)vfCtrl->usedV1LIadapt);
   fprintf(_ulog, "\nSurface pairs with obstructed views:   %10u\n", nAFwO);
   if(nAFwO>0) {
     fprintf(_ulog, "Average number of obstructions per pair:   %6.2f\n",
             (R8)nObstr / (R8)nAFwO);
-    fprintf(_ulog, "Adaptive viewpoint evaluations used:   %10u\n",
-            vfCtrl->usedVObs);
-    fprintf(_ulog, "Adaptive viewpoint evaluations lost:   %10u\n",
-            vfCtrl->wastedVObs);
-    fprintf(_ulog, "Non-zero viewpoint evaluations:        %10u\n",
-            vfCtrl->totVpt);
+    fprintf(_ulog, "Adaptive viewpoint evaluations used:   %10lu\n",
+            (unsigned long)vfCtrl->usedVObs);
+    fprintf(_ulog, "Adaptive viewpoint evaluations lost:   %10lu\n",
+            (unsigned long)vfCtrl->wastedVObs);
+    fprintf(_ulog, "Non-zero viewpoint evaluations:        %10lu\n",
+            (unsigned long)vfCtrl->totVpt);
     /***fprintf(_ulog, "Number of 1AI point-polygon evaluations: %8u\n",
       vfCtrl->totPoly);***/
     fprintf(_ulog, "Average number of polygons per viewpoint:  %6.2f\n\n",
@@ -439,13 +1051,26 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
  *  Return direction indicator: 1 = N to M, -1 = M to N.
  */
 
-IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
-                       IX *probableObstr, VFCTRL *vfCtrl)
+static IX ProjectionRelN(SRFDAT3D *srf, const IX *nRelS, IX k)
+{
+  return nRelS ? nRelS[k] : srf[k].NrelS;
+}
+
+static IX ProjectionRelM(SRFDAT3D *srf, const IX *mRelS, IX k)
+{
+  return mRelS ? mRelS[k] : srf[k].MrelS;
+}
+
+static IX ProjectionDirectionCore(SRFDAT3D *srf, SRFDATNM *srfN,
+                                  SRFDATNM *srfM, IX *probableObstr,
+                                  VFCTRL *vfCtrl, const IX *nRelS,
+                                  const IX *mRelS)
 /* srf  - data for all surfaces.
  * srfN - data for surface N.
  * srfM - data for surface M.
  * probableObstr  - list of probable obstructing surfaces (input and revised for output).
  * vfCtrl - computation controls.
+ * nRelS/mRelS - optional scratch arrays for orientation relative to S.
  */
 {
   IX j, k;   /* surface number */
@@ -478,14 +1103,14 @@ IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
     for(j=1; j<=vfCtrl->nProbObstr; j++) {
       R8 dist;
       k = probableObstr[j];
-      if(srf[k].NrelS >= 0) {
+      if(ProjectionRelN(srf, nRelS, k) >= 0) {
         VECTOR((&srfN->ctd), (&srf[k].ctd), (&v));
         dist = VDOT((&v), (&v));
         if(dist<sdtoN) {
           sdtoN = dist;
         }
       }
-      if(srf[k].MrelS >= 0) {
+      if(ProjectionRelM(srf, mRelS, k) >= 0) {
         VECTOR((&srfM->ctd), (&srf[k].ctd), (&v));
         dist = VDOT((&v), (&v));
         if(dist<sdtoM) {
@@ -520,10 +1145,10 @@ IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
     IX nosN=0, nosM=0;   /* number of surfaces facing N or M */
     for(j=1; j<=vfCtrl->nProbObstr; j++) {
       k = probableObstr[j];
-      if(srf[k].NrelS >= 0) {
+      if(ProjectionRelN(srf, nRelS, k) >= 0) {
         nosN++;
       }
-      if(srf[k].MrelS >= 0) {
+      if(ProjectionRelM(srf, mRelS, k) >= 0) {
         nosM++;
       }
     }
@@ -546,14 +1171,14 @@ IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
   k = 0;         /* eliminate probableObstr surfaces facing wrong direction */
   if(direction > 0) { /* projections from N toward M */
     for(j=1; j<=vfCtrl->nProbObstr; j++) {
-      if(srf[probableObstr[j]].MrelS >= 0) {
+      if(ProjectionRelM(srf, mRelS, probableObstr[j]) >= 0) {
         probableObstr[++k] = probableObstr[j];
       }
     }
   }
   if(direction < 0) { /* projections from M toward N */
     for(j=1; j<=vfCtrl->nProbObstr; j++) {
-      if(srf[probableObstr[j]].NrelS >= 0) {
+      if(ProjectionRelN(srf, nRelS, probableObstr[j]) >= 0) {
         probableObstr[++k] = probableObstr[j];
       }
     }
@@ -562,7 +1187,23 @@ IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
 
   return direction;
 
-}  /*  end of ProjectionDirection  */
+}  /*  end of ProjectionDirectionCore  */
+
+IX ProjectionDirection(SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
+                       IX *probableObstr, VFCTRL *vfCtrl)
+{
+  return ProjectionDirectionCore(srf, srfN, srfM, probableObstr, vfCtrl,
+                                 NULL, NULL);
+}
+
+static IX ProjectionDirectionWithScratch(SRFDAT3D *srf, SRFDATNM *srfN,
+                                         SRFDATNM *srfM, IX *probableObstr,
+                                         VFCTRL *vfCtrl, const IX *nRelS,
+                                         const IX *mRelS)
+{
+  return ProjectionDirectionCore(srf, srfN, srfM, probableObstr, vfCtrl,
+                                 nRelS, mRelS);
+}
 
 /***  ViewMethod.c  **********************************************************/
 

@@ -111,18 +111,26 @@ void *Alc_E(I4 length, I1 *file, IX line)
 
 #ifdef __TURBOC__  //  (16-bit limit: 2^16-1 = 65536 = 16384*4 = 8192*8)
   if(length > UINT_MAX - 32) {
-    error(3, file, line,"Element too large to allocate: %ld bytes\n", length);
+    error(3, file, line, "Element too large to allocate: %ld bytes\n",
+          (long)length);
   }
 #endif
   if(length < 1) {
-    error(3, file, line, "Element too small to allocate: %ld bytes\n", length);
+    error(3, file, line, "Element too small to allocate: %ld bytes\n",
+          (long)length);
   }
 
 #if( MEMTEST > 0 )
   p = (U1 *)malloc(length+8);
+# ifdef _OPENMP
+# pragma omp atomic
+# endif
   _bytesAllocated += length+8;
 #else
   p = (U1 *)malloc(length);
+# ifdef _OPENMP
+# pragma omp atomic
+# endif
   _bytesAllocated += length;
 #endif
 
@@ -146,7 +154,8 @@ void *Alc_E(I4 length, I1 *file, IX line)
 
   if(p == NULL) {
     MemNet("Alc_E error");
-    error(3, file, line, "Memory allocation failed for %u bytes\n", length);
+    error(3, file, line, "Memory allocation failed for %ld bytes\n",
+          (long)length);
   }
 
 #if( MEMTEST > 0 )      // set guard bytes
@@ -264,8 +273,14 @@ void *Fre_E(void *pm, UX length, I1 *file, IX line)
 #endif
 
 #if( MEMTEST > 0 )
+# ifdef _OPENMP
+# pragma omp atomic
+# endif
   _bytesFreed += length+8;
 #else
+# ifdef _OPENMP
+# pragma omp atomic
+# endif
   _bytesFreed += length;
 #endif
   free(p);
@@ -280,10 +295,22 @@ void *Fre_E(void *pm, UX length, I1 *file, IX line)
 
 I4 MemNet(I1 *msg)
 {
-  I4 netBytes=_bytesAllocated-_bytesFreed;
+  I4 bytesAllocated;
+  I4 bytesFreed;
+  I4 netBytes;
+
+#ifdef _OPENMP
+# pragma omp atomic read
+#endif
+  bytesAllocated = _bytesAllocated;
+#ifdef _OPENMP
+# pragma omp atomic read
+#endif
+  bytesFreed = _bytesFreed;
+  netBytes=bytesAllocated-bytesFreed;
 
   fprintf(_ulog, "%s: %ld bytes allocated, %ld freed, %ld net\n",
-          msg, _bytesAllocated, _bytesFreed, netBytes);
+          msg, (long)bytesAllocated, (long)bytesFreed, (long)netBytes);
   fflush(_ulog);
 
   return netBytes;
@@ -302,8 +329,8 @@ void MemList(void)
   if(_memList) {
     fprintf(_ulog, "Heap: loc,   size, line, file\n");
     for(pml=_memList; pml; pml=pml->next)
-      fprintf(_ulog, "[%p] %6d %5d %s\n",
-              pml->pam, pml->length, pml->line, pml->file);
+      fprintf(_ulog, "[%p] %6u %5d %s\n",
+              pml->pam, (unsigned)pml->length, pml->line, pml->file);
   }
   else {
     fprintf(_ulog, "No unfreed allocations.\n");
@@ -334,7 +361,8 @@ void MemRem(I1 *msg)
   struct heapinfo hp;   // heap information
   U4 bytes = coreleft();
   fprintf(_ulog, "%s:\n", msg);
-  fprintf(_ulog, "  Unallocated heap memory:  %ld bytes\n", bytes);
+  fprintf(_ulog, "  Unallocated heap memory:  %lu bytes\n",
+          (unsigned long)bytes);
 
 # if( MEMTEST > 1 )
   switch(heapcheck()) {
@@ -389,7 +417,8 @@ void *Alc_V(IX min_index, I4 max_index, IX size, I1 *file, IX line)
   I4 length = (max_index - min_index + 1) * size; /* length of vector (bytes) */
 
   if(length < 1) {
-    error(3, file, line,"Max index (%d) < min index (%d)", max_index, min_index);
+    error(3, file, line, "Max index (%ld) < min index (%d)",
+          (long)max_index, min_index);
   }
 
 #if( ANSIOFFSET > 0 )
