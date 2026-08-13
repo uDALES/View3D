@@ -61,6 +61,7 @@ void TestSubSrf(SRFDAT3D *srf, const IX *baseSrf, VFCTRL *vfCtrl);
 void GetCtrl(I1 *str, VFCTRL *vfCtrl)
 {
   I1 *p;
+  I4 index;
   IX i;
   R4 r;
 
@@ -155,23 +156,23 @@ void GetCtrl(I1 *str, VFCTRL *vfCtrl)
     else if(STRCMPI(p, "row") == 0)
     {
       p = strtok(NULL, "= ,");
-      if(IntCon(p, &i)) {
+      if(LongCon(p, &index)) {
         error(2, __FILE__, __LINE__, "Bad integer value: %s", p);
       } else {
-        if(i < 0) {
-          i = 0;
+        if(index < 0) {
+          index = 0;
         }
-        vfCtrl->row = i;
+        vfCtrl->row = (IX)index;
       }
     } else if(STRCMPI(p, "col") == 0) {
       p = strtok(NULL, "= ,");
-      if(IntCon(p, &i)) {
+      if(LongCon(p, &index)) {
         error(2, __FILE__, __LINE__, "Bad integer value: %s", p);
       } else {
-        if(i < 0) {
-          i = 0;
+        if(index < 0) {
+          index = 0;
         }
-        vfCtrl->col = i;
+        vfCtrl->col = (IX)index;
       }
     }
     else if(STRCMPI(p, "prjD") == 0)

@@ -111,6 +111,138 @@ static IX ProjectionDirectionWithScratch(SRFDAT3D *srf, SRFDATNM *srfN,
                                          VFCTRL *vfCtrl, const IX *nRelS,
                                          const IX *mRelS);
 
+static R8 ComputeUnobstructedAF(SRFDATNM *srfN, SRFDATNM *srfM,
+                                R8 distNM, R8 minArea, VFCTRL *vfCtrl,
+                                IX row, IX col)
+{
+  R8 AFnm;
+
+  vfCtrl->method = 5;
+  vfCtrl->failViewALI = 0;
+  ViewMethod(srfN, srfM, distNM, vfCtrl);
+  vfCtrl->epsAF = minArea * vfCtrl->epsAdap;
+  AFnm = ViewUnobstructed(vfCtrl, row, col);
+  if(vfCtrl->failViewALI) {
+    vfCtrl->failConverge = 1;
+  }
+  return AFnm;
+}
+
+static R8 ComputeObstructedAF(SRFDAT3D *srf, SRFDATNM *srfN,
+                              SRFDATNM *srfM, IX *probableObstr,
+                              const IX *projectionObstr, IX nProjectionObstr,
+                              VFCTRL *vfCtrl, const IX *nRelS,
+                              const IX *mRelS, IX *maxSrfT, R8 minArea,
+                              IX reverseProjection, IX *nUsedObstr)
+{
+  SRFDAT3X subs[5];
+  SRFDATNM *srf1;
+  SRFDATNM *srf2;
+  IX savedPrjReverse = vfCtrl->prjReverse;
+  IX direction;
+  IX j, nSubSrf;
+  R8 calcAF = 0.0;
+
+  memcpy(probableObstr+1, projectionObstr+1,
+         nProjectionObstr*sizeof(IX));
+  vfCtrl->nProbObstr = nProjectionObstr;
+  if(reverseProjection) {
+    vfCtrl->prjReverse = !vfCtrl->prjReverse;
+  }
+  if(nRelS && mRelS) {
+    direction = ProjectionDirectionWithScratch(srf, srfN, srfM,
+                                                probableObstr, vfCtrl,
+                                                nRelS, mRelS);
+  } else {
+    direction = ProjectionDirection(srf, srfN, srfM,
+                                    probableObstr, vfCtrl);
+  }
+  vfCtrl->prjReverse = savedPrjReverse;
+  if(direction > 0) {
+    srf1 = srfN;
+    srf2 = srfM;
+  } else {
+    srf1 = srfM;
+    srf2 = srfN;
+  }
+
+  if(vfCtrl->nProbObstr > *maxSrfT) {
+    Fre_V(vfCtrl->srfOT, 0, *maxSrfT, sizeof(SRFDAT3X),
+          __FILE__, __LINE__);
+    *maxSrfT = vfCtrl->nProbObstr + 4;
+    vfCtrl->srfOT = Alc_V(0, *maxSrfT, sizeof(SRFDAT3X),
+                          __FILE__, __LINE__);
+  }
+  CoordTrans3D(srf, srf1, srf2, probableObstr, vfCtrl);
+  *nUsedObstr = vfCtrl->nProbObstr;
+  if(!*nUsedObstr) {
+    return 0.0;
+  }
+
+  nSubSrf = Subsurface(&vfCtrl->srf1T, subs);
+  for(vfCtrl->failRecursion=j=0; j<nSubSrf; j++) {
+    vfCtrl->epsAF = minArea * vfCtrl->epsAdap;
+    if(subs[j].nv == 3) {
+      calcAF += ViewTP(subs[j].v, subs[j].area, 0, vfCtrl);
+    } else {
+      calcAF += ViewRP(subs[j].v, subs[j].area, 0, vfCtrl);
+    }
+  }
+  if(vfCtrl->failRecursion) {
+    vfCtrl->failConverge = 1;
+  }
+  return calcAF * srf2->rc * srf2->rc;
+}
+
+static R8 ComputeBoundedObstructedAF(
+    SRFDAT3D *srf, SRFDATNM *srfN, SRFDATNM *srfM,
+    IX *probableObstr, const IX *projectionObstr, IX nProjectionObstr,
+    VFCTRL *vfCtrl, const IX *nRelS, const IX *mRelS, IX *maxSrfT,
+    R8 distNM, R8 minArea, IX row, IX col, IX *nUsedObstr)
+{
+  R8 AFnm;
+  R8 upperAF;
+  R8 retryTolerance;
+
+  AFnm = ComputeObstructedAF(srf, srfN, srfM,
+                             probableObstr, projectionObstr,
+                             nProjectionObstr, vfCtrl, nRelS, mRelS,
+                             maxSrfT, minArea, 0, nUsedObstr);
+  upperAF = ComputeUnobstructedAF(srfN, srfM, distNM, minArea,
+                                  vfCtrl, row, col);
+  if(!(upperAF >= 0.0)) {
+    upperAF = 0.0;
+  } else if(upperAF > minArea) {
+    upperAF = minArea;
+  }
+  if(!*nUsedObstr) {
+    return upperAF;
+  }
+
+  /* Retry the opposite projection only after a material physical violation.
+     This resolves false quadrature convergence without doubling normal work. */
+  retryTolerance = MAX(minArea * vfCtrl->epsAdap, 1.0e-12);
+  if(!(AFnm >= 0.0) || AFnm > upperAF + retryTolerance) {
+    IX nRetryObstr;
+    R8 retryAF = ComputeObstructedAF(
+        srf, srfN, srfM, probableObstr, projectionObstr,
+        nProjectionObstr, vfCtrl, nRelS, mRelS, maxSrfT, minArea,
+        1, &nRetryObstr);
+    if(nRetryObstr && retryAF >= 0.0) {
+      AFnm = retryAF;
+      *nUsedObstr = nRetryObstr;
+    }
+  }
+
+  if(!(AFnm >= 0.0)) {
+    AFnm = 0.0;
+  } else if(AFnm > upperAF) {
+    AFnm = upperAF;
+  }
+  vfCtrl->method = 5;
+  return AFnm;
+}
+
 static IX SparseVFCompare(const void *a, const void *b)
 {
   const SPARSEVF_ENTRY *ea = (const SPARSEVF_ENTRY *)a;
@@ -337,8 +469,8 @@ static void SparseStatsLog(const VIEW3D_SPARSE_STATS *stats)
 static void View3DComputeSparseRow(SRFDAT3D *srf, const IX *base,
                                    const IX *possibleObstr, const R4 *area,
                                    VFCTRL *vfCtrl, IX *possibleObstrN,
-                                   IX *probableObstr, IX *nRelS, IX *mRelS,
-                                   IX *maxSrfT,
+                                   IX *probableObstr, IX *projectionObstr,
+                                   IX *nRelS, IX *mRelS, IX *maxSrfT,
                                    SPARSEVF_CONTEXT *sparseCtx,
                                    VIEW3D_SPARSE_STATS *stats, IX n)
 {
@@ -348,8 +480,6 @@ static void View3DComputeSparseRow(SRFDAT3D *srf, const IX *base,
   IX mayView;
   SRFDATNM srfN;
   SRFDATNM srfM;
-  SRFDATNM *srf1;
-  SRFDATNM *srf2;
   VECTOR3D vNM;
   R8 distNM;
   R8 minArea;
@@ -424,56 +554,29 @@ static void View3DComputeSparseRow(SRFDAT3D *srf, const IX *base,
         }
         nProb = k;
       }
+      vfCtrl->nProbObstr = nProb;
 
-      if(vfCtrl->nProbObstr) {
-        SRFDAT3X subs[5];
-        IX j, nSubSrf;
-        R8 calcAF = 0.0;
+      if(nProb) {
+        IX nUsedObstr;
 
-        if(ProjectionDirectionWithScratch(srf, &srfN, &srfM,
-                                          probableObstr, vfCtrl,
-                                          nRelS, mRelS) > 0) {
-          srf1 = &srfN;
-          srf2 = &srfM;
-        } else {
-          srf1 = &srfM;
-          srf2 = &srfN;
-        }
+        memcpy(projectionObstr+1, probableObstr+1, nProb*sizeof(IX));
+        AFnm = ComputeBoundedObstructedAF(
+            srf, &srfN, &srfM, probableObstr, projectionObstr, nProb,
+            vfCtrl, nRelS, mRelS, maxSrfT, distNM, minArea, n, m,
+            &nUsedObstr);
 
-        if(vfCtrl->nProbObstr > *maxSrfT) {
-          Fre_V(vfCtrl->srfOT, 0, *maxSrfT, sizeof(SRFDAT3X),
-                __FILE__, __LINE__);
-          *maxSrfT = vfCtrl->nProbObstr + 4;
-          vfCtrl->srfOT = Alc_V(0, *maxSrfT, sizeof(SRFDAT3X),
-                                __FILE__, __LINE__);
-        }
-        CoordTrans3D(srf, srf1, srf2, probableObstr, vfCtrl);
-
-        nSubSrf = Subsurface(&vfCtrl->srf1T, subs);
-        for(vfCtrl->failRecursion=j=0; j<nSubSrf; j++) {
-          vfCtrl->epsAF = minArea * vfCtrl->epsAdap;
-          if(subs[j].nv == 3) {
-            calcAF += ViewTP(subs[j].v, subs[j].area, 0, vfCtrl);
-          } else {
-            calcAF += ViewRP(subs[j].v, subs[j].area, 0, vfCtrl);
+        if(!nUsedObstr) {
+          if(vfCtrl->method < 5) {
+            stats->bins[vfCtrl->method][vfCtrl->nEdgeDiv] += 1;
           }
+          stats->nAFnO += 1;
+        } else {
+          stats->nObstr += nUsedObstr;
+          stats->nAFwO += 1;
         }
-        AFnm = calcAF * srf2->rc * srf2->rc;
-        if(vfCtrl->failRecursion) {
-          vfCtrl->failConverge = 1;
-        }
-        stats->nObstr += vfCtrl->nProbObstr;
-        stats->nAFwO += 1;
-        vfCtrl->method = 5;
       } else {
-        vfCtrl->method = 5;
-        vfCtrl->failViewALI = 0;
-        ViewMethod(&srfN, &srfM, distNM, vfCtrl);
-        vfCtrl->epsAF = minArea * vfCtrl->epsAdap;
-        AFnm = ViewUnobstructed(vfCtrl, n, m);
-        if(vfCtrl->failViewALI) {
-          vfCtrl->failConverge = 1;
-        }
+        AFnm = ComputeUnobstructedAF(&srfN, &srfM, distNM, minArea,
+                                     vfCtrl, n, m);
         if(vfCtrl->method < 5) {
           stats->bins[vfCtrl->method][vfCtrl->nEdgeDiv] += 1;
         }
@@ -535,6 +638,7 @@ static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
     IX maxSrfT = 4;
     IX *possibleObstrN;
     IX *probableObstr;
+    IX *projectionObstr;
     IX *nRelS;
     IX *mRelS;
     IX hadTmpMem;
@@ -563,6 +667,8 @@ static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
                            __FILE__, __LINE__);
     probableObstr = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX),
                           __FILE__, __LINE__);
+    projectionObstr = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX),
+                            __FILE__, __LINE__);
     nRelS = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
     mRelS = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
     localCtrl.srfOT = Alc_V(0, maxSrfT, sizeof(SRFDAT3X),
@@ -571,8 +677,8 @@ static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
 #pragma omp for schedule(dynamic,1)
     for(n=1; n<=vfCtrl->nRadSrf; n++) {
       View3DComputeSparseRow(srf, base, possibleObstr, area, &localCtrl,
-                             possibleObstrN, probableObstr, nRelS, mRelS,
-                             &maxSrfT,
+                             possibleObstrN, probableObstr, projectionObstr,
+                             nRelS, mRelS, &maxSrfT,
                              &threadSparse[tid], &threadStats[tid], n);
     }
 
@@ -580,6 +686,8 @@ static void View3DSparseParallel(SRFDAT3D *srf, const IX *base,
     Fre_V(localCtrl.srfOT, 0, maxSrfT, sizeof(SRFDAT3X),
           __FILE__, __LINE__);
     Fre_V(probableObstr, 1, vfCtrl->nAllSrf, sizeof(IX),
+          __FILE__, __LINE__);
+    Fre_V(projectionObstr, 1, vfCtrl->nAllSrf, sizeof(IX),
           __FILE__, __LINE__);
     Fre_V(possibleObstrN, 1, vfCtrl->nAllSrf, sizeof(IX),
           __FILE__, __LINE__);
@@ -684,13 +792,12 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
   IX *maskSrf;     /* list of mask and null surfaces */
   IX *possibleObstrN;  /* list of possible obstructions rel. to N */
   IX *probableObstr;   /* list of probable obstructions */
+  IX *projectionObstr; /* probable obstructions before direction filtering */
   IX nPossN;       /* number of possible obstructions rel. to N */
   IX nProb;        /* number of probable obstructions */
   IX mayView;      /* true if surfaces may view each other */
   SRFDATNM srfN;   /* row N surface */
   SRFDATNM srfM;   /* column M surface */
-  SRFDATNM *srf1;  /* view from srf1 to srf2 -- */
-  SRFDATNM *srf2;  /*   one is srfN, the other is srfM. */
   VECTOR3D vNM;    /* vector between centroids of srfN and srfM */
   R8 distNM;       /* distance between centroids of srfN and srfM */
   R8 minArea;      /* area of smaller surface */
@@ -724,6 +831,7 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
 
   possibleObstrN = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
   probableObstr = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
+  projectionObstr = Alc_V(1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
 
   vfCtrl->srfOT = Alc_V(0, maxSrfT, sizeof(SRFDAT3X), __FILE__, __LINE__);
   bins = Alc_MC(0, 4, 1, 5, sizeof(UX), __FILE__, __LINE__);
@@ -881,79 +989,30 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
           }
           nProb = k;
         }
+        vfCtrl->nProbObstr = nProb;
         //DumpOS(" Msk LOS:", nProb, probableObstr);
 
-        if(vfCtrl->nProbObstr) {   /*** obstructed view factors ***/
-          SRFDAT3X subs[5];    /* subsurfaces of surface 1  */
-          IX j, nSubSrf;       /* count / number of subsurfaces */
-          R8 calcAF = 0.0;
-          /* set direction of projection */
-          if(ProjectionDirection(srf, &srfN, &srfM,
-                                 probableObstr, vfCtrl) > 0) {
-            srf1 = &srfN;
-            srf2 = &srfM;
+        if(nProb) {   /*** obstructed view factors ***/
+          IX nUsedObstr;
+
+          memcpy(projectionObstr+1, probableObstr+1, nProb*sizeof(IX));
+          AFnm = ComputeBoundedObstructedAF(
+              srf, &srfN, &srfM, probableObstr, projectionObstr, nProb,
+              vfCtrl, NULL, NULL, &maxSrfT, distNM, minArea, _row, _col,
+              &nUsedObstr);
+
+          if(!nUsedObstr) {
+            if(vfCtrl->method < 5) {
+              bins[vfCtrl->method][vfCtrl->nEdgeDiv] += 1;
+            }
+            nAFnO += 1;
           } else {
-            srf1 = &srfM;
-            srf2 = &srfN;
+            nObstr += nUsedObstr;
+            nAFwO += 1;
           }
-
-          if(vfCtrl->col) {
-            fprintf(_ulog, " Project rays from srf %d to srf %d\n",
-                    srf1->nr, srf2->nr);
-            //          DumpSrfNM("from srf", srf1);
-            //          DumpSrfNM("  to srf", srf2);
-            fprintf(_ulog, " %d probable obtructions:\n", vfCtrl->nProbObstr);
-            for(j=1; j<=vfCtrl->nProbObstr; j++) {
-              DumpSrf3D("   surface", srf+probableObstr[j]);
-            }
-          } else if(_list>0 && vfCtrl->row) {
-            fprintf(_ulog, " %d probable obtructions\n", vfCtrl->nProbObstr);
-          }
-
-          if(vfCtrl->nProbObstr > maxSrfT) { /* expand srfOT array */
-            Fre_V(vfCtrl->srfOT, 0, maxSrfT, sizeof(SRFDAT3X), __FILE__, __LINE__);
-            maxSrfT = vfCtrl->nProbObstr + 4;
-            vfCtrl->srfOT = Alc_V(0, maxSrfT, sizeof(SRFDAT3X), __FILE__, __LINE__);
-          }
-          CoordTrans3D(srf, srf1, srf2, probableObstr, vfCtrl);
-
-          nSubSrf = Subsurface(&vfCtrl->srf1T, subs);
-          for(vfCtrl->failRecursion=j=0; j<nSubSrf; j++) {
-            //          minArea = MIN(subs[j].area, vfCtrl->srf2T.area);
-            vfCtrl->epsAF = minArea * vfCtrl->epsAdap;
-            if(subs[j].nv == 3) {
-              calcAF += ViewTP(subs[j].v, subs[j].area, 0, vfCtrl);
-            } else {
-              calcAF += ViewRP(subs[j].v, subs[j].area, 0, vfCtrl);
-            }
-          }
-          AFnm = calcAF * srf2->rc * srf2->rc;   /* area scaling factor */
-          if(vfCtrl->failRecursion) {
-            fprintf(_ulog, " row %d, col %d,  recursion did not converge, AF %g\n",
-                    _row, _col, AFnm);
-            vfCtrl->failConverge = 1;
-          }
-          nObstr += vfCtrl->nProbObstr;
-          nAFwO += 1;
-          vfCtrl->method = 5;
         } else {                    /*** unobstructed view factors ***/
-          //SRFDATNM *srf1;  /* pointer to surface 1 (smaller surface) */
-          //SRFDATNM *srf2;  /* pointer to surface 2 */
-          vfCtrl->method = 5;
-          vfCtrl->failViewALI = 0;
-          //if(srfN.rc >= srfM.rc)
-          //  { srf1 = &srfM; srf2 = &srfN; }
-          //else
-          //  { srf1 = &srfN; srf2 = &srfM; }
-          ViewMethod(&srfN, &srfM, distNM, vfCtrl);
-          //        minArea = MIN(srfN.area, srfM.area);
-          vfCtrl->epsAF = minArea * vfCtrl->epsAdap;
-          AFnm = ViewUnobstructed(vfCtrl, _row, _col);
-          if(vfCtrl->failViewALI) {
-            fprintf(_ulog, " row %d, col %d,  line integral did not converge, AF %g\n",
-                    _row, _col, AFnm);
-            vfCtrl->failConverge = 1;
-          }
+          AFnm = ComputeUnobstructedAF(&srfN, &srfM, distNM, minArea,
+                                       vfCtrl, _row, _col);
           if(vfCtrl->method<5) { // ???
             bins[vfCtrl->method][vfCtrl->nEdgeDiv] += 1;   /* count edge divisions */
           }
@@ -1037,6 +1096,7 @@ void View3D(SRFDAT3D *srf, const IX *base, IX *possibleObstr,
   }
   Fre_MC(bins, 0, 4, 1, 5, sizeof(IX), __FILE__, __LINE__);
   Fre_V(vfCtrl->srfOT, 0, maxSrfT, sizeof(SRFDAT3X), __FILE__, __LINE__);
+  Fre_V(projectionObstr, 1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
   Fre_V(probableObstr, 1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
   Fre_V(possibleObstrN, 1, vfCtrl->nAllSrf, sizeof(IX), __FILE__, __LINE__);
 
